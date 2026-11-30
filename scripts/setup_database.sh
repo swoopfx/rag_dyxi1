@@ -55,6 +55,7 @@ DB_NAME=$(read_env_var "MYSQL_DATABASE" "rag_metadata")
 
 # Table names from .env
 TBL_DOCS=$(read_env_var "TABLE_NAME_DOCUMENTS" "rag_document_metadata")
+TBL_CHUNKS=$(read_env_var "TABLE_NAME_CHUNKS" "rag_chunk_metadata")
 TBL_TABLES=$(read_env_var "TABLE_NAME_TABLES" "rag_extracted_tables")
 TBL_IMAGES=$(read_env_var "TABLE_NAME_IMAGES" "rag_extracted_images")
 TBL_FORMULAS=$(read_env_var "TABLE_NAME_FORMULAS" "rag_extracted_formulas")
@@ -141,6 +142,7 @@ if command -v mysql >/dev/null 2>&1; then
     # Execute DDL with dynamic table and database substitutions
     if sed -e "s/\`rag_metadata\`/\`${DB_NAME}\`/g" \
            -e "s/\`rag_document_metadata\`/\`${TBL_DOCS}\`/g" \
+           -e "s/\`rag_chunk_metadata\`/\`${TBL_CHUNKS}\`/g" \
            -e "s/\`rag_extracted_tables\`/\`${TBL_TABLES}\`/g" \
            -e "s/\`rag_extracted_images\`/\`${TBL_IMAGES}\`/g" \
            -e "s/\`rag_extracted_formulas\`/\`${TBL_FORMULAS}\`/g" \

@@ -1,100 +1,112 @@
-# Traceability & Queryable Relationship Guide: MySQL <-> Qdrant (`dyxi_stag`)
+# Traceability & Queryable Relationship Guide: MySQL $\leftrightarrow$ Qdrant (`dyxi_stag`)
 
-This document details the exact **traceable and queryable relationship** between the structured artifacts (tables, images, LaTeX formulas) stored in MySQL and the dense vector embeddings stored in Qdrant Vector Database collection **`dyxi_stag`**, including storage wiping, targeted subdirectory ingestion, and batch controls.
+This guide documents the **three-layer data separation**, **bidirectional traceability contract**, and **collection/index/database targeting workflows** between MySQL (`rag_metadata`) and Qdrant (`dyxi_stag`) for the neurodivergent education & developmental neuroscience RAG system. See [INGESTION_DATA_LAYERS.md](file:///c:/llm/RAG/docs/INGESTION_DATA_LAYERS.md) for the complete field specification.
 
 ---
 
-## 1. Architectural Summary: The Dual-Store Contract
+## 1. Dual-Store Contract: Layer 1 Vectors vs. Layer 2/3 Payloads
 
-In this enterprise RAG implementation:
-- **Qdrant Vector Database** stores semantic summary embeddings ($768$-dimensional vectors) in collection **`dyxi_stag`**, optimized for high-recall Cosine similarity search across text passages, table schemas, formulas, and AI visual descriptions.
-- **MySQL Database** stores pristine, intact source artifacts (raw Markdown tables, JSON row arrays, exact LaTeX math formulas, high-resolution visual assets, and AI image descriptions).
+1. **Layer 1 — Before Embedding (Dense Vector Similarity)**:
+   - [`chunker.py`](file:///c:/llm/RAG/app/ingestion/chunking/chunker.py) and [`metadata_optimizer.py`](file:///c:/llm/RAG/app/ingestion/metadata_optimizer.py) extract Layer 1 (`summary`, `contextualized_text`, `headings`, `domain_terminology`), Layer 2 (`age_band`, `neurotypes`, `cognitive_domains`, `support_focus`, `audience`, `doc_type`, `category`, `is_deprecated`), and Layer 3 (`entities`, `evidence_source`) signals and inherit document-level context across chunks and multimodal elements.
+   - [`format_prepended_chunk_text`](file:///c:/llm/RAG/app/ingestion/metadata_optimizer.py) injects **only Layer 1 semantic signals** (`headings`, `domain_terminology`, `summary`) directly into `chunk.embedding_text` and multimodal summaries before vectorization.
+2. **Layer 2 & Layer 3 — In Qdrant Payload (Hard Filtering + Verification)**:
+   - Qdrant payloads store `content_type` + Layer 2 (`age_band`, `neurotypes`, `cognitive_domains`, `support_focus`, `audience`, `doc_type`, `category`, `is_deprecated`) + Layer 3 (`document_id`, `chunk_id` or artifact ID, `source_file`, `page_numbers`, `entities`, `evidence_source`, `raw_text`) with `KEYWORD`, `INTEGER`, and `BOOL` payload indexes and **zero duplicated fields**.
+3. **All Three Layers — In MySQL (Relational Record & Intact Artifact Store)**:
+   - `rag_chunk_metadata` persists Layer 1 (`summary`, `contextualized_text`, `headings_json`, `domain_terminology_json`), Layer 2 (`age_band`, `neurotypes_json`, `cognitive_domains_json`, `support_focus`, `audience`, `doc_type`, `category`, `is_deprecated`), Layer 3 (`document_id`, `chunk_id`, `source_file`, `page_numbers_json`, `entities_json`, `evidence_source`, `raw_text`), and `qdrant_point_id`.
+   - `rag_extracted_tables`, `rag_extracted_images`, and `rag_extracted_formulas` store intact Markdown/JSON tables, Gemini Vision image descriptions, and raw LaTeX equations.
 
 ```mermaid
 sequenceDiagram
     autonumber
-    actor User as User Question
-    participant Ret as retrieval.py (processor)
-    participant Qd as Qdrant (dyxi_stag)
-    participant My as MySQL (Indexed Lookup)
-    participant LLM as Target LLM
+    actor User as Caregiver / Educator
+    participant Router as Future LLMQuery Router
+    participant Ret as retrieve_similar_chunks()
+    participant Qd as Qdrant (--collection)
+    participant My as MySQL (--database)
 
-    User->>Ret: "Query Engine and Vector Index architecture"
-    Ret->>Qd: Cosine Search(embed_query(q), limit=5)
-    Qd-->>Ret: Hit: content_type="image_summary", image_id="b885...#image_000", score=0.8044
-    Ret->>My: SELECT description, saved_path, base64_uri FROM rag_extracted_images WHERE image_id="b885...#image_000"
-    My-->>Ret: AI Visual Description, image path, base64 URI
-    Ret->>Ret: Build formatted prompt block ### [IMAGE ELEMENT] ...
-    Ret->>LLM: Ingest pristine context + User Query
-    LLM-->>User: Accurate answer with visual insights & architectural relationships
+    User->>Router: "What sensory-friendly process art helps a 4-year-old autistic child?"
+    Router-->>Ret: semantic_query="sensory-friendly process art", metadata_filters={neurotype:"Autism", age_band:"2-6"}
+    Ret->>Qd: Cosine Search(embed_query, query_filter=build_qdrant_filter(metadata_filters))
+    Qd-->>Ret: Matched chunks & table/image summaries with chunk_id / table_id / image_id
+    Ret->>My: Hydrate intact tables, formulas, images, or chunk records by ID
+    My-->>Ret: Pristine Markdown / LaTeX / visual descriptions
+    Ret-->>User: Grounded context block with metadata references
 ```
 
 ---
 
-## 2. Storage Wiping & Targeted Re-Indexing (`--wipe`, `--sub-dir`, `--max-files`)
+## 2. Shared Foreign Key & Identifier Contracts
 
-### 2.1 The `--wipe` Mechanism
-When re-indexing a dataset or switching document collections:
-- **MySQL Purge**: Executes `DELETE FROM` across `rag_extracted_tables`, `rag_extracted_formulas`, `rag_extracted_images`, and `rag_document_metadata`.
-- **Qdrant Recreation**: Executes `delete_collection(dyxi_stag)` followed immediately by `create_collection(dyxi_stag, size=768, distance=Cosine)`.
-- Ensures zero orphan points, zero dangling foreign keys, and zero duplicate vectors.
+Table names are configurable via `.env` (`TABLE_NAME_DOCUMENTS`, `TABLE_NAME_CHUNKS`, `TABLE_NAME_TABLES`, `TABLE_NAME_IMAGES`, `TABLE_NAME_FORMULAS`):
 
-### 2.2 Subdirectory Targeting (`--sub-dir`)
-Allows partitioning documents inside `DATA/`:
-- `DATA/finetunes/` $\to$ processed via `--sub-dir finetunes`.
-- `DATA/noisy/` $\to$ processed via `--sub-dir noisy`.
-- The scanner restricts traversal strictly to `DATA/<sub_dir>`, ignoring other sibling folders.
-
-### 2.3 Volume Ceiling (`--max-files`)
-Limits execution to a fixed number of documents (e.g. `--max-files 10`). Useful for staged production rollouts, continuous integration smoke tests, and API token budgeting.
-
----
-
-## 3. Shared Foreign Key & Identifier Contracts
-
-Every entity possesses a deterministic identifier shared between MySQL and Qdrant (`dyxi_stag`). Table names are fully configurable via `.env` (`TABLE_NAME_DOCUMENTS`, `TABLE_NAME_TABLES`, `TABLE_NAME_IMAGES`, `TABLE_NAME_FORMULAS`):
-
-| Entity Type | Shared Foreign Key | Formula | MySQL Table (Configurable via `.env`) & Column | Qdrant Point Payload |
+| Entity Type | Shared Key | Deterministic Formula | MySQL Table & Unique Column | Qdrant Payload & Index |
 |---|---|---|---|---|
-| **Document** | `document_id` | `uuid.uuid5(NAMESPACE_URL, file_path)` | `${TABLE_NAME_DOCUMENTS}.document_id` (Unique Index) | `payload["document_id"]` |
-| **Table** | `table_id` | `{document_id}#table_{index:03d}` | `${TABLE_NAME_TABLES}.table_id` (Unique Index) | `payload["table_id"]` |
-| **LaTeX Formula** | `formula_id` | `{document_id}#formula_{index:03d}` | `${TABLE_NAME_FORMULAS}.formula_id` (Unique Index) | `payload["formula_id"]` |
-| **Image** | `image_id` | `{document_id}#image_{index:03d}` | `${TABLE_NAME_IMAGES}.image_id` (Unique Index) | `payload["image_id"]` |
-| **Text Chunk** | `chunk_id` | `{file_name}#chunk_{index:05d}` | Referenceable via `file_name` & `page_no` | `payload["chunk_id"]` |
+| **Document** | `document_id` | `uuid5(NAMESPACE_URL, resolved_file_path)` | `rag_document_metadata.document_id` | `payload["document_id"]` (`KEYWORD`) |
+| **Text Chunk** | `chunk_id` | `{file_name}#chunk_{index:05d}` | `rag_chunk_metadata.chunk_id` | `payload["chunk_id"]` (`KEYWORD`) |
+| **Table** | `table_id` | `{document_id}#table_{index:03d}` | `rag_extracted_tables.table_id` | `payload["table_id"]` (`KEYWORD`) |
+| **LaTeX Formula** | `formula_id` | `{document_id}#formula_{index:03d}` | `rag_extracted_formulas.formula_id` | `payload["formula_id"]` (`KEYWORD`) |
+| **Image** | `image_id` | `{document_id}#image_{index:03d}` | `rag_extracted_images.image_id` | `payload["image_id"]` (`KEYWORD`) |
+| **Qdrant Point** | `qdrant_point_id` | `uuid5(NAMESPACE_DNS, entry_id)` | `rag_chunk_metadata.qdrant_point_id` | Point UUID `id` |
 
 ---
 
-## 4. CLI & Programmatic Reference
+## 3. Targeting Collections, Indexes, Databases & Wipe Scopes
 
-### Setup & Ingestion CLI Commands
-```bash
-# 0. Initialize MySQL database (rag_metadata) and lookup tables
-./scripts/setup_database.sh                         # Bash (Linux/macOS/Git Bash)
-.\scripts\setup_database.ps1                       # PowerShell (Windows)
+### 3.1 Database Initialization
+```powershell
+# PowerShell (Windows) — default DB from .env or custom -Database
+.\scripts\setup_database.ps1
+.\scripts\setup_database.ps1 -Database rag_neuro_staging
 
-# 1. Full clean wipe and re-install of DATA/ into dyxi_stag
-python -m app.ingestion.processor --wipe --collection dyxi_stag
-
-# 2. Ingest only files inside DATA/finetunes
-python -m app.ingestion.processor --sub-dir finetunes
-
-# 3. Clean wipe and ingest at most 5 files from DATA/finetunes
-python -m app.ingestion.processor --wipe --sub-dir finetunes --max-files 5
+# Bash (Linux/macOS/Git Bash)
+./scripts/setup_database.sh
+./scripts/setup_database.sh -d rag_neuro_staging -u root -p
 ```
 
-### Python API
+### 3.2 Targeted Ingestion & Wiping
+```powershell
+# Wipe both Qdrant collection + MySQL database and ingest DATA/true_data
+python -m app.ingestion.processor --wipe --sub-dir true_data --collection dyxi_stag --database rag_metadata
+
+# Target a separate eval collection + eval database (zero impact on production)
+python -m app.ingestion.processor --wipe --sub-dir true_data --max-files 2 --collection neuro_eval --database rag_neuro_eval
+
+# Wipe ONLY Qdrant collection (keeps MySQL intact)
+python -m app.ingestion.processor --wipe-qdrant-only --collection neuro_eval
+
+# Wipe ONLY MySQL database tables (keeps Qdrant intact)
+python -m app.ingestion.processor --wipe-mysql-only --database rag_neuro_eval
+
+# Wipe BOTH Qdrant collection and MySQL tables without ingesting
+python -m app.ingestion.processor --wipe-only --collection neuro_eval --database rag_neuro_eval
+
+# Verify/create Qdrant payload indexes on an existing collection without wiping vectors
+python -m app.ingestion.processor --recreate-indexes --collection dyxi_stag
+```
+
+### 3.3 Python API for Future `LLMQuery` & Auditing
 ```python
-from app.ingestion.processor import ingest_directory, wipe_all_storage
+from app.ingestion.processor import MySQLMetadataManager, QdrantVectorManager, retrieve_similar_chunks
 
-# Wipe everything
-wipe_all_storage(collection_name="dyxi_stag")
+db_mgr = MySQLMetadataManager(database_name="rag_metadata")
+qd_mgr = QdrantVectorManager(default_collection="dyxi_stag")
 
-# Targeted ingestion with limits
-summary = ingest_directory(
-    directory_path="DATA",
-    sub_dir="finetunes",
-    max_files=5,
-    wipe=False,
-    collection_name="dyxi_stag"
+# Hard-filtered vector retrieval + MySQL hydration (supports singular or list values)
+hits = retrieve_similar_chunks(
+    query="sensory-friendly process art activities",
+    top_k=5,
+    collection_name="dyxi_stag",
+    qdrant_manager=qd_mgr,
+    mysql_manager=db_mgr,
+    exclude_deprecated=True,
+    metadata_filters={
+        "neurotypes": ["Autism", "Sensory Processing"],
+        "cognitive_domain": "Tactile Processing",
+        "age_band": "2-6",
+    },
 )
+
+# Direct relational lookup / auditing across multi-value neurotypes & cognitive domains
+chunks = db_mgr.query_chunks_by_metadata(neurotype="Autism", cognitive_domain="Tactile Processing", age_band="2-6", exclude_deprecated=True)
+exact_chunk = db_mgr.get_chunk_by_id(chunks[0]["chunk_id"]) if chunks else None
 ```

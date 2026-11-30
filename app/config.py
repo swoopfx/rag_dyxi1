@@ -1,4 +1,5 @@
 import os
+from typing import Optional
 import urllib.parse
 from dotenv import load_dotenv
 
@@ -36,6 +37,7 @@ class Settings:
 
     # --- 4. Relational Database Table Names (Constant Configuration) ---
     TABLE_NAME_DOCUMENTS = os.getenv("TABLE_NAME_DOCUMENTS", "rag_document_metadata")
+    TABLE_NAME_CHUNKS = os.getenv("TABLE_NAME_CHUNKS", "rag_chunk_metadata")
     TABLE_NAME_TABLES = os.getenv("TABLE_NAME_TABLES", "rag_extracted_tables")
     TABLE_NAME_IMAGES = os.getenv("TABLE_NAME_IMAGES", "rag_extracted_images")
     TABLE_NAME_FORMULAS = os.getenv("TABLE_NAME_FORMULAS", "rag_extracted_formulas")
@@ -81,9 +83,16 @@ class Settings:
     LANGSMITH_API_KEY = os.getenv("LANGSMITH_API_KEY", "")
     LANGSMITH_PROJECT = os.getenv("LANGSMITH_PROJECT", "")
 
-    def get_mysql_url(self) -> str:
+    # --- 9. Metadata Optimization & Lightweight LLM Tagging ---
+    ENABLE_METADATA_PREPENDING = os.getenv("ENABLE_METADATA_PREPENDING", "true").lower() in ("true", "1", "yes")
+    ENABLE_LLM_CHUNK_TAGGING = os.getenv("ENABLE_LLM_CHUNK_TAGGING", "true").lower() in ("true", "1", "yes")
+    METADATA_EXTRACTION_MODEL = os.getenv("METADATA_EXTRACTION_MODEL", "gemini-3.5-flash-lite")
+    METADATA_EXTRACTION_FALLBACK_MODEL = os.getenv("METADATA_EXTRACTION_FALLBACK_MODEL", "gemini-3.1-flash-lite")
+    METADATA_EXTRACTION_CONCURRENCY = int(os.getenv("METADATA_EXTRACTION_CONCURRENCY", "8"))
+
+    def get_mysql_url(self, database_name: Optional[str] = None) -> str:
         """Construct a standardized SQLAlchemy MySQL connection URL with pymysql."""
-        if self.MYSQL_URL:
+        if self.MYSQL_URL and not database_name:
             return self.MYSQL_URL
         user = urllib.parse.quote_plus(self.MYSQL_USER) if self.MYSQL_USER else "root"
         password = (
@@ -93,7 +102,7 @@ class Settings:
         )
         host = self.MYSQL_HOST or "localhost"
         port = self.MYSQL_PORT or 3306
-        db = self.MYSQL_DATABASE or "rag_metadata"
+        db = database_name or self.MYSQL_DATABASE or "rag_metadata"
         return f"mysql+pymysql://{user}{password}@{host}:{port}/{db}?charset=utf8mb4"
 
 

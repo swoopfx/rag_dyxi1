@@ -22,23 +22,52 @@ def test_init_schema_sql():
     assert "CREATE DATABASE IF NOT EXISTS `rag_metadata`" in content
     assert "USE `rag_metadata`;" in content
     
-    # Check all four tables
+    # Check all five tables
     expected_tables = [
         "rag_document_metadata",
+        "rag_chunk_metadata",
         "rag_extracted_tables",
         "rag_extracted_images",
-        "rag_extracted_formulas"
+        "rag_extracted_formulas",
     ]
     for table in expected_tables:
         pattern = rf"CREATE TABLE IF NOT EXISTS `{table}`"
         assert re.search(pattern, content), f"Table {table} not found in schema"
         
-    # Check critical columns
+    # Check critical 3-layer columns
     assert "`description` LONGTEXT NULL" in content, "Missing description column in rag_extracted_images"
+    assert "`chunk_id` VARCHAR(255) NOT NULL" in content
+    assert "`qdrant_point_id` VARCHAR(64) NOT NULL" in content
+    # Layer 1
+    assert "`summary` TEXT NULL" in content
+    assert "`contextualized_text` LONGTEXT NULL" in content
+    assert "`headings_json` TEXT NULL" in content
+    assert "`domain_terminology_json` TEXT NULL" in content
+    # Layer 2
+    assert "`age_band` VARCHAR(64) NULL" in content
+    assert "`neurotypes_json` TEXT NULL" in content
+    assert "`cognitive_domains_json` TEXT NULL" in content
+    assert "`support_focus` VARCHAR(128) NULL" in content
+    assert "`audience` VARCHAR(64) NULL" in content
+    assert "`doc_type` VARCHAR(128) NULL" in content
+    assert "`category` VARCHAR(128) NULL" in content
+    assert "`is_deprecated` TINYINT(1) NOT NULL DEFAULT 0" in content
+    # Layer 3
+    assert "`document_id` VARCHAR(128) NOT NULL" in content
+    assert "`source_file` VARCHAR(1024) NULL" in content
+    assert "`page_numbers_json` TEXT NULL" in content
+    assert "`entities_json` TEXT NULL" in content
+    assert "`evidence_source` VARCHAR(255) NULL" in content
+    assert "`raw_text` LONGTEXT NOT NULL" in content
+    # Collapsed duplicates removed
+    assert "`neurotype`" not in content
+    assert "`cognitive_domain`" not in content
+    assert "`prepended_metadata_header`" not in content
+    assert "`attributes_json`" not in content
+    # Multimodal artifact IDs
     assert "`formula_id` VARCHAR(128) NOT NULL" in content
     assert "`table_id` VARCHAR(128) NOT NULL" in content
     assert "`image_id` VARCHAR(128) NOT NULL" in content
-    assert "`document_id` VARCHAR(128) NOT NULL" in content
 
 def test_script_files_exist():
     assert Path("scripts/setup_database.sh").exists()
@@ -48,6 +77,7 @@ def test_script_files_exist():
 def test_env_table_names_and_constants():
     from app.config import settings
     from app.ingestion.processor import (
+        ChunkMetadataRecord,
         DocumentMetadataRecord,
         ExtractedTableRecord,
         ExtractedImageRecord,
@@ -56,12 +86,14 @@ def test_env_table_names_and_constants():
 
     # Verify table names in settings
     assert settings.TABLE_NAME_DOCUMENTS == "rag_document_metadata"
+    assert settings.TABLE_NAME_CHUNKS == "rag_chunk_metadata"
     assert settings.TABLE_NAME_TABLES == "rag_extracted_tables"
     assert settings.TABLE_NAME_IMAGES == "rag_extracted_images"
     assert settings.TABLE_NAME_FORMULAS == "rag_extracted_formulas"
 
     # Verify SQLAlchemy models bind to settings dynamically
     assert DocumentMetadataRecord.__tablename__ == settings.TABLE_NAME_DOCUMENTS
+    assert ChunkMetadataRecord.__tablename__ == settings.TABLE_NAME_CHUNKS
     assert ExtractedTableRecord.__tablename__ == settings.TABLE_NAME_TABLES
     assert ExtractedImageRecord.__tablename__ == settings.TABLE_NAME_IMAGES
     assert ExtractedFormulaRecord.__tablename__ == settings.TABLE_NAME_FORMULAS
@@ -348,6 +380,158 @@ def test_ingestion_evaluation_metrics_and_logfire():
         logfire.span = orig_span
 
     print(f"Verified ingestion evaluation metrics: {len(chunks)} chunks, {total_tokens} total tokens, {avg_tokens} avg tokens/chunk.")
+
+
+def test_mysql_manager_migrates_legacy_chunk_table_columns(tmp_path):
+    """Verify MySQLMetadataManager automatically migrates older rag_chunk_metadata schemas in-place."""
+    import sqlalchemy
+    from app.config import settings
+    from app.ingestion.chunking.chunker import ChunkMetadata, ProcessedChunk
+    from app.ingestion.processor import MySQLMetadataManager
+
+    db_path = tmp_path / "legacy_schema.db"
+    db_url = f"sqlite:///{db_path}"
+    table_name = settings.TABLE_NAME_CHUNKS
+
+    # Simulate pre-existing table created before 3-layer migration (with legacy & duplicate columns)
+    engine = sqlalchemy.create_engine(db_url)
+    with engine.begin() as conn:
+        conn.execute(
+            sqlalchemy.text(
+                f"""
+                CREATE TABLE {table_name} (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    chunk_id VARCHAR(255) NOT NULL UNIQUE,
+                    document_id VARCHAR(128) NOT NULL,
+                    qdrant_point_id VARCHAR(64) NOT NULL,
+                    chunk_index INTEGER NOT NULL,
+                    raw_text TEXT NOT NULL,
+                    branch VARCHAR(128),
+                    year INTEGER,
+                    quarter VARCHAR(16),
+                    department VARCHAR(128),
+                    neurotype VARCHAR(128),
+                    cognitive_domain VARCHAR(128),
+                    prepended_metadata_header TEXT,
+                    attributes_json TEXT
+                )
+                """
+            )
+        )
+    engine.dispose()
+
+    mgr = MySQLMetadataManager(database_url=db_url)
+    cols = {c["name"] for c in sqlalchemy.inspect(mgr.engine).get_columns(table_name)}
+    for required in (
+        "summary",
+        "contextualized_text",
+        "headings_json",
+        "domain_terminology_json",
+        "prepended_metadata_header",
+        "age_band",
+        "neurotypes_json",
+        "cognitive_domains_json",
+        "support_focus",
+        "audience",
+        "doc_type",
+        "category",
+        "is_deprecated",
+        "structured_metadata_text",
+        "source_file",
+        "page_numbers_json",
+        "entities_json",
+        "evidence_source",
+        "raw_text",
+    ):
+        assert required in cols, f"Expected migrated column '{required}' in {table_name}"
+    for legacy in (
+        "branch",
+        "year",
+        "quarter",
+        "department",
+        "neurotype",
+        "cognitive_domain",
+        "attributes_json",
+    ):
+        assert legacy not in cols, f"Expected legacy/duplicate column '{legacy}' to be dropped from {table_name}"
+
+    chunk = ProcessedChunk(
+        chunk_id="SAFE_LLM_REFLECTION_PROMPT.md#chunk_00000",
+        index=0,
+        text="Adult-only reflection aid for caregiver observation.",
+        contextualized_text="Adult-only reflection aid for caregiver observation.",
+        metadata=ChunkMetadata(
+            source_file="SAFE_LLM_REFLECTION_PROMPT.md",
+            neurotype="Neurodivergent",
+            age_band="2-6",
+            support_focus="Caregiver Reflection",
+            audience="Caregiver",
+            category="Clinical Guardrails",
+            evidence_source="CDC",
+            domain_terminology=["Caregiver Reflection", "Non-Diagnostic Guardrails"],
+        ),
+    )
+    stored = mgr.store_document_chunks("doc-safe-123", [chunk])
+    assert stored == 1
+    fetched = mgr.get_chunk_by_id(chunk.chunk_id)
+    assert fetched is not None
+    assert fetched["neurotypes"] == ["Neurodivergent"]
+    assert fetched["age_band"] == "2-6"
+    assert fetched["evidence_source"] == "CDC"
+    assert fetched["domain_terminology"] == ["Caregiver Reflection", "Non-Diagnostic Guardrails"]
+
+
+def test_cli_targeting_flags_and_database_override():
+    """Verify CLI parser supports targeting specific collections, databases, wipe scopes, indexes, and filters."""
+    from app.config import settings
+    from app.ingestion.processor import build_cli_parser
+
+    # 1. Verify database name override on settings.get_mysql_url
+    custom_url = settings.get_mysql_url(database_name="rag_neuro_eval")
+    assert "/rag_neuro_eval?" in custom_url
+
+    # 2. Verify CLI flags for targeting collection, database, indexes, wiping, and query filters
+    parser = build_cli_parser()
+    args = parser.parse_args([
+        "--collection", "neuro_eval_col",
+        "--database", "rag_neuro_eval",
+        "--sub-dir", "true_data",
+        "--max-files", "3",
+        "--wipe",
+        "--recreate-indexes",
+        "--query", "sensory-friendly process art",
+        "--neurotype", "Autism",
+        "--neurotype", "ADHD",
+        "--age-band", "2-6",
+        "--cognitive-domain", "Tactile Processing",
+        "--cognitive-domain", "Emotional Regulation",
+        "--support-focus", "Process Art",
+        "--audience", "Caregiver",
+        "--doc-type", "Research Notes",
+        "--exclude-deprecated",
+    ])
+
+    assert args.collection == "neuro_eval_col"
+    assert args.database == "rag_neuro_eval"
+    assert args.sub_dir == "true_data"
+    assert args.max_files == 3
+    assert args.wipe is True
+    assert args.recreate_indexes is True
+    assert args.neurotype == ["Autism", "ADHD"]
+    assert args.age_band == "2-6"
+    assert args.cognitive_domain == ["Tactile Processing", "Emotional Regulation"]
+    assert args.support_focus == "Process Art"
+    assert args.audience == "Caregiver"
+    assert args.doc_type == "Research Notes"
+    assert args.exclude_deprecated is True
+
+    wipe_q_args = parser.parse_args(["--wipe-qdrant-only", "-c", "custom_idx"])
+    assert wipe_q_args.wipe_qdrant_only is True
+    assert wipe_q_args.collection == "custom_idx"
+
+    wipe_m_args = parser.parse_args(["--wipe-mysql-only", "--db-url", "sqlite:///custom.db"])
+    assert wipe_m_args.wipe_mysql_only is True
+    assert wipe_m_args.db_url == "sqlite:///custom.db"
 
 
 if __name__ == "__main__":

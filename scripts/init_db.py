@@ -52,6 +52,7 @@ def load_config(args):
     # Configurable Table Names from .env
     tables = {
         "documents": os.getenv("TABLE_NAME_DOCUMENTS", "rag_document_metadata"),
+        "chunks": os.getenv("TABLE_NAME_CHUNKS", "rag_chunk_metadata"),
         "tables": os.getenv("TABLE_NAME_TABLES", "rag_extracted_tables"),
         "images": os.getenv("TABLE_NAME_IMAGES", "rag_extracted_images"),
         "formulas": os.getenv("TABLE_NAME_FORMULAS", "rag_extracted_formulas"),
@@ -75,7 +76,7 @@ def init_database():
     print(f" Target User:     {user}")
     print(f" Target Database: {database}")
     print(f" SQL File:        {sql_file}")
-    print(f" Tables Config:   docs={tables['documents']}, tables={tables['tables']}")
+    print(f" Tables Config:   docs={tables['documents']}, chunks={tables['chunks']}, tables={tables['tables']}")
     print(f"                  images={tables['images']}, formulas={tables['formulas']}")
     print("-" * 70)
 
@@ -101,6 +102,7 @@ def init_database():
         # Dynamic replacements from .env
         sql_script = sql_script.replace("`rag_metadata`", f"`{database}`")
         sql_script = sql_script.replace("`rag_document_metadata`", f"`{tables['documents']}`")
+        sql_script = sql_script.replace("`rag_chunk_metadata`", f"`{tables['chunks']}`")
         sql_script = sql_script.replace("`rag_extracted_tables`", f"`{tables['tables']}`")
         sql_script = sql_script.replace("`rag_extracted_images`", f"`{tables['images']}`")
         sql_script = sql_script.replace("`rag_extracted_formulas`", f"`{tables['formulas']}`")

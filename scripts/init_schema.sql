@@ -104,3 +104,47 @@ CREATE TABLE IF NOT EXISTS `rag_extracted_formulas` (
     INDEX `idx_formula_doc_id` (`document_id`),
     INDEX `idx_formula_page_no` (`document_id`, `page_no`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ------------------------------------------------------------------------------
+-- Table 5: rag_chunk_metadata
+-- 3-layer chunk data (Semantic embedding, Structured metadata, Traceability & evidence)
+-- linked bidirectionally to Qdrant points
+-- ------------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS `rag_chunk_metadata` (
+    `id` INT AUTO_INCREMENT PRIMARY KEY,
+    `chunk_id` VARCHAR(255) NOT NULL,
+    `document_id` VARCHAR(128) NOT NULL,
+    `qdrant_point_id` VARCHAR(64) NOT NULL,
+    `chunk_index` INT NOT NULL,
+    -- Layer 1: Semantic embedding signals
+    `summary` TEXT NULL,
+    `contextualized_text` LONGTEXT NULL,
+    `headings_json` TEXT NULL,
+    `domain_terminology_json` TEXT NULL,
+    -- Layer 2: Structured metadata (hard filtering)
+    `age_band` VARCHAR(64) NULL,
+    `neurotypes_json` TEXT NULL,
+    `cognitive_domains_json` TEXT NULL,
+    `support_focus` VARCHAR(128) NULL,
+    `audience` VARCHAR(64) NULL,
+    `doc_type` VARCHAR(128) NULL,
+    `category` VARCHAR(128) NULL,
+    `is_deprecated` TINYINT(1) NOT NULL DEFAULT 0,
+    -- Layer 3: Traceability and evidence
+    `source_file` VARCHAR(1024) NULL,
+    `page_numbers_json` TEXT NULL,
+    `entities_json` TEXT NULL,
+    `evidence_source` VARCHAR(255) NULL,
+    `raw_text` LONGTEXT NOT NULL,
+    `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE KEY `uk_chunk_id` (`chunk_id`),
+    INDEX `idx_chunk_doc_id` (`document_id`),
+    INDEX `idx_chunk_qdrant_id` (`qdrant_point_id`),
+    INDEX `idx_chunk_age_band` (`age_band`),
+    INDEX `idx_chunk_support_focus` (`support_focus`),
+    INDEX `idx_chunk_audience` (`audience`),
+    INDEX `idx_chunk_doc_type` (`doc_type`),
+    INDEX `idx_chunk_category` (`category`),
+    INDEX `idx_chunk_evidence_source` (`evidence_source`),
+    INDEX `idx_chunk_deprecated` (`is_deprecated`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

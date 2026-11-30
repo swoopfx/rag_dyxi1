@@ -46,7 +46,7 @@ except ImportError:
     import logging
     logger = logging.getLogger(__name__)
 import pypdf
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 # Docling imports
 from docling.chunking import HybridChunker
@@ -218,9 +218,149 @@ class ChunkMetadata(BaseModel):
     is_contextualized: bool = Field(
         default=True, description="Whether contextualized_text contains prepended hierarchical headers"
     )
+    # ------------------------------------------------------------------
+    # Layer 1 — Semantic embedding signals
+    # ------------------------------------------------------------------
+    domain_terminology: List[str] = Field(
+        default_factory=list,
+        description="Layer 1: High-signal educational & neuroscience domain terminology prepended prior to embedding",
+    )
+    summary: Optional[str] = Field(
+        default=None, description="Layer 1: Concise chunk summary prepended prior to embedding"
+    )
+    prepended_metadata_header: Optional[str] = Field(
+        default=None,
+        description="Layer 1: Formatted [Semantic Context | Headings | Domain Terminology | Summary] header prepended prior to embedding",
+    )
+    # ------------------------------------------------------------------
+    # Layer 2 — Structured metadata (hard filtering & BM25 indexing)
+    # ------------------------------------------------------------------
+    age_band: Optional[str] = Field(
+        default=None, description="Layer 2: Target developmental age range (e.g. 2-4, 2-6, 4-8, 6-12)"
+    )
+    neurotypes: List[str] = Field(
+        default_factory=list, description="Layer 2: Specific neurodevelopmental profiles/neurotypes (e.g. ['Autism', 'ADHD', 'Dyslexia'])"
+    )
+    cognitive_domains: List[str] = Field(
+        default_factory=list, description="Layer 2: Specific cognitive or neurodevelopmental domains (e.g. ['Executive Function', 'Working Memory', 'Tactile Processing'])"
+    )
+    support_focus: Optional[str] = Field(
+        default=None, description="Layer 2: Pedagogical or support strategy (e.g. Scaffolding, Process Art, Clinical Guardrails)"
+    )
+    audience: Optional[str] = Field(
+        default=None, description="Layer 2: Intended reader (Caregiver, Educator, Clinician, Researcher)"
+    )
+    doc_type: Optional[str] = Field(
+        default=None, description="Layer 2: Document classification (e.g. Research Notes, Reflection Prompt, Caregiver Guide)"
+    )
+    category: Optional[str] = Field(
+        default=None, description="Layer 2: Primary educational or neuroscience category assigned by metadata tagger"
+    )
+    is_deprecated: bool = Field(
+        default=False, description="Layer 2: Whether content describes outdated, superseded, or debunked guidance"
+    )
+    structured_metadata_text: Optional[str] = Field(
+        default=None,
+        description="BM25 lexical text over Layer 2 fields + entities, evidence_source, domain_terminology, and headings",
+    )
+    # ------------------------------------------------------------------
+    # Layer 3 — Traceability and evidence
+    # ------------------------------------------------------------------
+    entities: List[str] = Field(
+        default_factory=list, description="Layer 3: Extracted theorists, frameworks, neural systems, and clinical bodies"
+    )
+    evidence_source: Optional[str] = Field(
+        default=None, description="Layer 3: Primary empirical citation, standard, or clinical source"
+    )
     extra: Dict[str, Any] = Field(
         default_factory=dict, description="Additional custom metadata from loader or caller"
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_legacy_singular_fields(cls, data: Any) -> Any:
+        """Accept both plural lists (`neurotypes`, `cognitive_domains`) and singular aliases (`neurotype`, `cognitive_domain`)."""
+        if not isinstance(data, dict):
+            return data
+        out = dict(data)
+        if "neurotype" in out:
+            single = out.pop("neurotype")
+            if single and not out.get("neurotypes"):
+                out["neurotypes"] = [single] if isinstance(single, str) else list(single)
+        if "cognitive_domain" in out:
+            single_cd = out.pop("cognitive_domain")
+            if single_cd and not out.get("cognitive_domains"):
+                out["cognitive_domains"] = [single_cd] if isinstance(single_cd, str) else list(single_cd)
+        return out
+
+    @property
+    def neurotype(self) -> Optional[str]:
+        """Primary (first) neurotype for singular convenience access."""
+        return self.neurotypes[0] if self.neurotypes else None
+
+    @property
+    def cognitive_domain(self) -> Optional[str]:
+        """Primary (first) cognitive domain for singular convenience access."""
+        return self.cognitive_domains[0] if self.cognitive_domains else None
+
+    def to_layer1_dict(self, contextualized_text: str = "") -> Dict[str, Any]:
+        """Layer 1 — Semantic embedding fields used exclusively for vector similarity."""
+        return {
+            "summary": self.summary,
+            "contextualized_text": contextualized_text,
+            "headings": list(self.headings),
+            "domain_terminology": list(self.domain_terminology),
+        }
+
+    def to_layer2_dict(self) -> Dict[str, Any]:
+        """Layer 2 — Structured metadata fields used for hard filtering in Qdrant & MySQL."""
+        return {
+            "age_band": self.age_band,
+            "neurotypes": list(self.neurotypes),
+            "cognitive_domains": list(self.cognitive_domains),
+            "support_focus": self.support_focus,
+            "audience": self.audience,
+            "doc_type": self.doc_type,
+            "category": self.category or "General",
+            "is_deprecated": bool(self.is_deprecated),
+        }
+
+    def to_layer3_dict(
+        self,
+        document_id: str,
+        chunk_id: str,
+        raw_text: str,
+    ) -> Dict[str, Any]:
+        """Layer 3 — Traceability and evidence fields used for verification and citation."""
+        return {
+            "document_id": document_id,
+            "chunk_id": chunk_id,
+            "source_file": self.source_file,
+            "page_numbers": list(self.page_numbers),
+            "entities": list(self.entities),
+            "evidence_source": self.evidence_source,
+            "raw_text": raw_text,
+        }
+
+    def to_structured_metadata_text(self) -> str:
+        """Return canonical BM25 lexical text over Layer 2 + entities, evidence_source, domain_terminology, and headings."""
+        if self.structured_metadata_text and self.structured_metadata_text.strip():
+            return self.structured_metadata_text
+        from app.ingestion.metadata_optimizer import build_structured_metadata_text
+
+        return build_structured_metadata_text(
+            headings=self.headings,
+            neurotypes=self.neurotypes,
+            cognitive_domains=self.cognitive_domains,
+            age_band=self.age_band,
+            support_focus=self.support_focus,
+            audience=self.audience,
+            doc_type=self.doc_type,
+            category=self.category,
+            entities=self.entities,
+            evidence_source=self.evidence_source,
+            domain_terminology=self.domain_terminology,
+        )
 
 
 class ProcessedChunk(BaseModel):
@@ -248,6 +388,10 @@ class ProcessedChunk(BaseModel):
         ...,
         description="Hierarchically enriched text with section headers and captions prepended by HybridChunker",
     )
+    prepended_text: Optional[str] = Field(
+        default=None,
+        description="Chunk text with prepended metadata context (titles, headers, category, summary) for embedding optimization",
+    )
     metadata: ChunkMetadata = Field(...,
                                     description="Structural metadata and provenance")
 
@@ -256,13 +400,16 @@ class ProcessedChunk(BaseModel):
         """Text optimized for vector embeddings in app.services.retreival.embeddings.
 
         What:
-            Returns contextualized_text containing prepended section headers and captions.
+            Returns prepended_text (containing prepended titles, headers, category, and summary)
+            if available, otherwise falls back to contextualized_text or raw text.
 
         Why:
-            Injecting hierarchical section headers automatically resolves ambiguous pronouns
-            and sub-points (e.g. '3. Eligibility' under 'Chapter 2: Health Insurance') without
-            requiring costly LLM-based summarization calls.
+            Injecting prepended metadata context optimizes embedding density, allowing
+            the embedding model to capture structural provenance, document title, and
+            topical category directly in the dense vector.
         """
+        if self.prepended_text and self.prepended_text.strip():
+            return self.prepended_text
         return self.contextualized_text if self.contextualized_text.strip() else self.text
 
     @property
@@ -275,26 +422,80 @@ class ProcessedChunk(BaseModel):
         """Convenience accessor for heading breadcrumbs."""
         return self.metadata.headings
 
+    def to_layered_dict(self, document_id: str) -> Dict[str, Any]:
+        """Return the chunk explicitly partitioned into its three canonical data layers."""
+        return {
+            "layer_1_semantic": self.metadata.to_layer1_dict(
+                contextualized_text=self.contextualized_text
+            ),
+            "layer_2_structured": self.metadata.to_layer2_dict(),
+            "layer_3_traceability": self.metadata.to_layer3_dict(
+                document_id=document_id,
+                chunk_id=self.chunk_id,
+                raw_text=self.text,
+            ),
+        }
+
     def to_langchain_document(self) -> Any:
-        """Convert chunk to a standard LangChain Document object."""
+        """Convert chunk to a standard LangChain Document object with non-duplicated 3-layer metadata."""
         from langchain_core.documents import Document
+
+        metadata: Dict[str, Any] = {
+            # Layer 1 provenance fields
+            **self.metadata.to_layer1_dict(contextualized_text=self.contextualized_text),
+            "prepended_metadata_header": self.metadata.prepended_metadata_header,
+            # Layer 2 structured filter & BM25 lexical fields
+            **self.metadata.to_layer2_dict(),
+            "structured_metadata_text": self.metadata.to_structured_metadata_text(),
+            # Layer 3 traceability & evidence fields
+            "chunk_id": self.chunk_id,
+            "source_file": self.metadata.source_file,
+            "page_numbers": list(self.metadata.page_numbers),
+            "entities": list(self.metadata.entities),
+            "evidence_source": self.metadata.evidence_source,
+            "raw_text": self.text,
+            # Chunking telemetry
+            "index": self.index,
+            "num_tokens": self.metadata.num_tokens,
+            "doc_items_count": self.metadata.doc_items_count,
+            "is_contextualized": self.metadata.is_contextualized,
+        }
+        if self.metadata.extra:
+            metadata.update(self.metadata.extra)
 
         return Document(
             page_content=self.embedding_text,
-            metadata={
-                "chunk_id": self.chunk_id,
-                "index": self.index,
-                "raw_text": self.text,
-                "source": self.metadata.source_file,
-                "page_numbers": self.metadata.page_numbers,
-                "headings": self.metadata.headings,
-                "captions": self.metadata.captions,
-                "num_tokens": self.metadata.num_tokens,
-                "doc_items_count": self.metadata.doc_items_count,
-                "is_contextualized": self.metadata.is_contextualized,
-                **self.metadata.extra,
-            },
+            metadata=metadata,
         )
+
+    def to_qdrant_payload(
+        self,
+        document_id: str,
+        extra_payload: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Build deduplicated Qdrant vector payload containing Layer 2 filters, BM25 text, header, and Layer 3 evidence.
+
+        Layer 1 (`summary`, `contextualized_text`, `headings`, `domain_terminology`) is
+        embedded into the dense vector via `self.embedding_text` and persisted in MySQL, while
+        `prepended_metadata_header` preserves the exact header string and `structured_metadata_text`
+        supports native Qdrant BM25 full-text ranking over structured metadata.
+        """
+        payload: Dict[str, Any] = {
+            "content_type": "text",
+            "prepended_metadata_header": self.metadata.prepended_metadata_header,
+            "structured_metadata_text": self.metadata.to_structured_metadata_text(),
+            # Layer 2 — Structured metadata (hard filtering)
+            **self.metadata.to_layer2_dict(),
+            # Layer 3 — Traceability and evidence (verification)
+            **self.metadata.to_layer3_dict(
+                document_id=document_id,
+                chunk_id=self.chunk_id,
+                raw_text=self.text,
+            ),
+        }
+        if extra_payload:
+            payload.update(extra_payload)
+        return payload
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert chunk to a JSON-serializable dictionary."""
@@ -769,11 +970,43 @@ def stream_convert_and_chunk(
 # ==============================================================================
 
 
+def enrich_chunks_with_contextual_metadata(
+    chunks: Sequence[ProcessedChunk],
+    document_title: Optional[str] = None,
+    document_metadata: Optional[Dict[str, Any]] = None,
+    enable_llm_tagging: bool = False,
+    enable_prepending: bool = True,
+    tagging_model: Optional[str] = None,
+    tagging_fallback_model: Optional[str] = None,
+) -> List[ProcessedChunk]:
+    """Extract high-signal educational/neuroscience metadata and prepend headers before embedding."""
+    if not chunks:
+        return []
+    from app.ingestion.metadata_optimizer import batch_extract_and_prepend_chunks
+
+    return list(
+        batch_extract_and_prepend_chunks(
+            chunks=chunks,
+            document_title=document_title,
+            document_metadata=document_metadata,
+            enable_llm=enable_llm_tagging,
+            enable_prepending=enable_prepending,
+            model=tagging_model,
+            fallback_model=tagging_fallback_model,
+        )
+    )
+
+
 def chunk_text(
     text: str,
     max_tokens: int = DEFAULT_MAX_TOKENS,
     source_file: Optional[str] = None,
     extra_metadata: Optional[Dict[str, Any]] = None,
+    enable_metadata_optimization: bool = True,
+    enable_llm_tagging: bool = False,
+    enable_prepending: bool = True,
+    tagging_model: Optional[str] = None,
+    tagging_fallback_model: Optional[str] = None,
 ) -> List[ProcessedChunk]:
     """Chunk raw text or markdown into ProcessedChunk objects using paragraph boundaries and token estimation.
 
@@ -782,9 +1015,14 @@ def chunk_text(
         max_tokens: Maximum token budget per chunk.
         source_file: Identifier or filename of the source file.
         extra_metadata: Additional metadata dictionary to attach to chunks.
+        enable_metadata_optimization: Extract structured filter metadata and prepend context (default: True).
+        enable_llm_tagging: Use lightweight LLM for tag extraction instead of fast heuristics (default: False).
+        enable_prepending: Prepend contextual metadata header to `prepended_text` before embedding (default: True).
+        tagging_model: Optional lightweight LLM model override.
+        tagging_fallback_model: Optional fallback LLM model override.
 
     Returns:
-        List of ProcessedChunk objects with estimated token counts and sequential IDs.
+        List of ProcessedChunk objects with estimated token counts, structured metadata, and prepended embedding text.
     """
     if not text or not text.strip():
         return []
@@ -915,6 +1153,17 @@ def chunk_text(
             )
         )
 
+    if enable_metadata_optimization and chunks:
+        chunks = enrich_chunks_with_contextual_metadata(
+            chunks=chunks,
+            document_title=file_id,
+            document_metadata=extra_metadata,
+            enable_llm_tagging=enable_llm_tagging,
+            enable_prepending=enable_prepending,
+            tagging_model=tagging_model,
+            tagging_fallback_model=tagging_fallback_model,
+        )
+
     total_tokens = sum(c.metadata.num_tokens or 0 for c in chunks)
     avg_tokens = round(total_tokens / len(chunks), 2) if chunks else 0.0
     logger.debug(
@@ -936,6 +1185,11 @@ def chunk_document(
     document_timeout: float = DEFAULT_DOCUMENT_TIMEOUT,
     custom_tokenizer: Optional[BaseTokenizer] = None,
     extra_metadata: Optional[Dict[str, Any]] = None,
+    enable_metadata_optimization: bool = True,
+    enable_llm_tagging: bool = False,
+    enable_prepending: bool = True,
+    tagging_model: Optional[str] = None,
+    tagging_fallback_model: Optional[str] = None,
 ) -> List[ProcessedChunk]:
     """Execute production-level structure-aware document chunking using Docling HybridChunker.
 
@@ -969,6 +1223,7 @@ def chunk_document(
     """
     with _logfire_span("chunk_document", max_tokens=max_tokens, merge_peers=merge_peers) as span:
         doc_name = "document"
+        doc_level_meta: Dict[str, Any] = dict(extra_metadata or {})
         chunks: List[ProcessedChunk] = []
 
         # 1. Handle MultimodalDocument returned by load.py
@@ -986,6 +1241,7 @@ def chunk_document(
             combined_meta = dict(document.metadata)
             if extra_metadata:
                 combined_meta.update(extra_metadata)
+            doc_level_meta = combined_meta
 
             if document.raw_document is not None:
                 chunks = chunk_docling_document(
@@ -1005,6 +1261,7 @@ def chunk_document(
                     max_tokens=max_tokens,
                     source_file=document.file_path or document.file_name,
                     extra_metadata=combined_meta,
+                    enable_metadata_optimization=False,
                 )
             else:
                 # If raw_document was not retained, re-stream via file_path
@@ -1090,6 +1347,18 @@ def chunk_document(
             f"[Logfire] Document chunking completed for '{doc_name}': {len(chunks)} chunks created, "
             f"{total_tokens} total tokens (avg {avg_tokens:.1f}, min {min_tokens}, max {max_tokens_val})."
         )
+
+        if enable_metadata_optimization and chunks:
+            chunks = enrich_chunks_with_contextual_metadata(
+                chunks=chunks,
+                document_title=doc_name,
+                document_metadata=doc_level_meta,
+                enable_llm_tagging=enable_llm_tagging,
+                enable_prepending=enable_prepending,
+                tagging_model=tagging_model,
+                tagging_fallback_model=tagging_fallback_model,
+            )
+
         return chunks
 
 
@@ -1106,6 +1375,11 @@ def stream_chunks(
     document_timeout: float = DEFAULT_DOCUMENT_TIMEOUT,
     custom_tokenizer: Optional[BaseTokenizer] = None,
     extra_metadata: Optional[Dict[str, Any]] = None,
+    enable_metadata_optimization: bool = True,
+    enable_llm_tagging: bool = False,
+    enable_prepending: bool = True,
+    tagging_model: Optional[str] = None,
+    tagging_fallback_model: Optional[str] = None,
 ) -> Iterator[ProcessedChunk]:
     """Streamingly yield ProcessedChunk instances in real-time as page batches convert."""
     if isinstance(document, (MultimodalDocument, DoclingDocument)):
@@ -1115,10 +1389,16 @@ def stream_chunks(
             merge_peers=merge_peers,
             custom_tokenizer=custom_tokenizer,
             extra_metadata=extra_metadata,
+            enable_metadata_optimization=enable_metadata_optimization,
+            enable_llm_tagging=enable_llm_tagging,
+            enable_prepending=enable_prepending,
+            tagging_model=tagging_model,
+            tagging_fallback_model=tagging_fallback_model,
         ):
             yield chunk
     else:
-        yield from stream_convert_and_chunk(
+        doc_title = document.name if isinstance(document, DocumentStream) else Path(str(document)).name
+        for chunk in stream_convert_and_chunk(
             source=document,
             page_chunk_size=page_chunk_size,
             doc_batch_concurrency=doc_batch_concurrency,
@@ -1130,7 +1410,18 @@ def stream_chunks(
             table_batch_size=table_batch_size,
             document_timeout=document_timeout,
             extra_metadata=extra_metadata,
-        )
+        ):
+            if enable_metadata_optimization:
+                enrich_chunks_with_contextual_metadata(
+                    chunks=[chunk],
+                    document_title=doc_title,
+                    document_metadata=extra_metadata,
+                    enable_llm_tagging=enable_llm_tagging,
+                    enable_prepending=enable_prepending,
+                    tagging_model=tagging_model,
+                    tagging_fallback_model=tagging_fallback_model,
+                )
+            yield chunk
 
 
 def chunk_multimodal_documents(

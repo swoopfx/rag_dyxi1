@@ -1,9 +1,9 @@
 <#
 .SYNOPSIS
-    Enterprise Agentic RAG: PowerShell Database & Table Setup Script
+    Neurodivergent Education & Neuroscience RAG: PowerShell Database & Table Setup Script
 .DESCRIPTION
     Creates the necessary MySQL database (rag_metadata) and all lookup tables
-    (rag_document_metadata, rag_extracted_tables, rag_extracted_images, rag_extracted_formulas)
+    (rag_document_metadata, rag_chunk_metadata, rag_extracted_tables, rag_extracted_images, rag_extracted_formulas)
     defined in init_schema.sql.
 .PARAMETER Host
     MySQL Server host (default: from .env or localhost)

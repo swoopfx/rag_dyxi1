@@ -13,7 +13,7 @@ import io
 import mimetypes
 from pathlib import Path
 import re
-from typing import Any, Dict, Iterator, List, Literal, Optional, Sequence, Union
+from typing import Any, Dict, Iterator, List, Literal, Optional, Union
 
 import pandas as pd
 try:
