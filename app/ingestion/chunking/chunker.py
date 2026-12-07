@@ -187,6 +187,10 @@ class GeminiTokenEstimator(BaseTokenizer):
         """Return self as the underlying tokenizer object."""
         return self
 
+    def __call__(self, text: str) -> int:
+        """Allow Docling/semchunk splitters to invoke the estimator directly."""
+        return self.count_tokens(text)
+
 
 # ==============================================================================
 # STRUCTURED CHUNK DATA MODELS
@@ -264,13 +268,49 @@ class ChunkMetadata(BaseModel):
         description="BM25 lexical text over Layer 2 fields + entities, evidence_source, domain_terminology, and headings",
     )
     # ------------------------------------------------------------------
-    # Layer 3 — Traceability and evidence
+    # Layer 3 — Traceability, evidence & Docling chunk relationships
     # ------------------------------------------------------------------
     entities: List[str] = Field(
         default_factory=list, description="Layer 3: Extracted theorists, frameworks, neural systems, and clinical bodies"
     )
     evidence_source: Optional[str] = Field(
         default=None, description="Layer 3: Primary empirical citation, standard, or clinical source"
+    )
+    section_path: Optional[str] = Field(
+        default=None,
+        description="Layer 3: Joined hierarchical Docling section breadcrumb path (' > ')",
+    )
+    prev_chunk_id: Optional[str] = Field(
+        default=None,
+        description="Layer 3: Preceding sequential chunk_id within the same document",
+    )
+    next_chunk_id: Optional[str] = Field(
+        default=None,
+        description="Layer 3: Following sequential chunk_id within the same document",
+    )
+    parent_chunk_id: Optional[str] = Field(
+        default=None,
+        description="Layer 3: Parent chunk_id resolved via Docling parent/self_ref graph or heading hierarchy",
+    )
+    related_chunk_ids: List[str] = Field(
+        default_factory=list,
+        description="Layer 3: Ordered related chunk_ids sharing Docling parent containers, section siblings, or adjacent links",
+    )
+    docling_self_refs: List[str] = Field(
+        default_factory=list,
+        description="Layer 3: Docling DocItem JSON pointer self_ref identifiers contained in this chunk",
+    )
+    docling_parent_refs: List[str] = Field(
+        default_factory=list,
+        description="Layer 3: Docling DocItem parent.cref references pointing to parent document nodes",
+    )
+    docling_child_refs: List[str] = Field(
+        default_factory=list,
+        description="Layer 3: Docling DocItem child cref references within the document tree",
+    )
+    docling_labels: List[str] = Field(
+        default_factory=list,
+        description="Layer 3: Semantic Docling item labels merged into this chunk (e.g. paragraph, list_item, table)",
     )
     extra: Dict[str, Any] = Field(
         default_factory=dict, description="Additional custom metadata from loader or caller"
@@ -331,7 +371,8 @@ class ChunkMetadata(BaseModel):
         chunk_id: str,
         raw_text: str,
     ) -> Dict[str, Any]:
-        """Layer 3 — Traceability and evidence fields used for verification and citation."""
+        """Layer 3 — Traceability, evidence, and Docling chunk relationship breadcrumbs."""
+        section_path = self.section_path or (" > ".join(self.headings) if self.headings else None)
         return {
             "document_id": document_id,
             "chunk_id": chunk_id,
@@ -340,6 +381,15 @@ class ChunkMetadata(BaseModel):
             "entities": list(self.entities),
             "evidence_source": self.evidence_source,
             "raw_text": raw_text,
+            "section_path": section_path,
+            "prev_chunk_id": self.prev_chunk_id,
+            "next_chunk_id": self.next_chunk_id,
+            "parent_chunk_id": self.parent_chunk_id,
+            "related_chunk_ids": list(self.related_chunk_ids),
+            "docling_self_refs": list(self.docling_self_refs),
+            "docling_parent_refs": list(self.docling_parent_refs),
+            "docling_child_refs": list(self.docling_child_refs),
+            "docling_labels": list(self.docling_labels),
         }
 
     def to_structured_metadata_text(self) -> str:
@@ -447,13 +497,16 @@ class ProcessedChunk(BaseModel):
             # Layer 2 structured filter & BM25 lexical fields
             **self.metadata.to_layer2_dict(),
             "structured_metadata_text": self.metadata.to_structured_metadata_text(),
-            # Layer 3 traceability & evidence fields
-            "chunk_id": self.chunk_id,
-            "source_file": self.metadata.source_file,
-            "page_numbers": list(self.metadata.page_numbers),
-            "entities": list(self.metadata.entities),
-            "evidence_source": self.metadata.evidence_source,
-            "raw_text": self.text,
+            # Layer 3 traceability, evidence & Docling chunk relationship breadcrumbs
+            **{
+                k: v
+                for k, v in self.metadata.to_layer3_dict(
+                    document_id="",
+                    chunk_id=self.chunk_id,
+                    raw_text=self.text,
+                ).items()
+                if k != "document_id"
+            },
             # Chunking telemetry
             "index": self.index,
             "num_tokens": self.metadata.num_tokens,
@@ -482,6 +535,7 @@ class ProcessedChunk(BaseModel):
         """
         payload: Dict[str, Any] = {
             "content_type": "text",
+            "summary": self.metadata.summary,
             "prepended_metadata_header": self.metadata.prepended_metadata_header,
             "structured_metadata_text": self.metadata.to_structured_metadata_text(),
             # Layer 2 — Structured metadata (hard filtering)
@@ -688,6 +742,145 @@ def slice_pdf_to_page_batches(
 # CORE CHUNKING ENGINES
 # ==============================================================================
 
+_DOCLING_ROOT_REFS = frozenset({"#/body", "#/furniture"})
+
+
+def _extract_cref(ref_obj: Any) -> Optional[str]:
+    """Extract a canonical Docling JSON pointer string from a RefItem or raw string."""
+    if ref_obj is None:
+        return None
+    cref = getattr(ref_obj, "cref", None)
+    text = str(cref if cref is not None else ref_obj).strip()
+    return text or None
+
+
+def _extract_docling_item_relationships(doc_items: Optional[Sequence[Any]]) -> Dict[str, List[str]]:
+    """Extract Docling DocItem self, parent, child refs and semantic labels cleanly."""
+    self_refs: List[str] = []
+    parent_refs: List[str] = []
+    child_refs: List[str] = []
+    labels: List[str] = []
+
+    if not doc_items:
+        return {
+            "self_refs": self_refs,
+            "parent_refs": parent_refs,
+            "child_refs": child_refs,
+            "labels": labels,
+        }
+
+    for item in doc_items:
+        s_ref = _extract_cref(getattr(item, "self_ref", None))
+        if s_ref and s_ref not in self_refs:
+            self_refs.append(s_ref)
+
+        p_ref = _extract_cref(getattr(item, "parent", None))
+        if p_ref and p_ref not in parent_refs:
+            parent_refs.append(p_ref)
+
+        for child in (getattr(item, "children", None) or []):
+            c_ref = _extract_cref(child)
+            if c_ref and c_ref not in child_refs:
+                child_refs.append(c_ref)
+
+        raw_label = getattr(item, "label", None)
+        if raw_label is not None:
+            label_val = getattr(raw_label, "value", raw_label)
+            label_str = str(label_val).strip()
+            if label_str and label_str not in labels:
+                labels.append(label_str)
+
+    return {
+        "self_refs": self_refs,
+        "parent_refs": parent_refs,
+        "child_refs": child_refs,
+        "labels": labels,
+    }
+
+
+def _link_chunk_relationships(
+    chunks: Sequence[ProcessedChunk],
+    preserve_existing_parent: bool = False,
+    max_related: int = 12,
+) -> None:
+    """Populate sequential, hierarchical parent/child, and sibling Docling breadcrumbs on chunks."""
+    if not chunks:
+        return
+
+    self_ref_to_chunk: Dict[str, str] = {}
+    parent_ref_to_chunks: Dict[str, List[str]] = {}
+    section_to_chunks: Dict[tuple[str, ...], List[str]] = {}
+
+    for chunk in chunks:
+        meta = chunk.metadata
+        if meta.headings and not meta.section_path:
+            meta.section_path = " > ".join(meta.headings)
+
+        for s_ref in meta.docling_self_refs:
+            if s_ref not in self_ref_to_chunk:
+                self_ref_to_chunk[s_ref] = chunk.chunk_id
+
+        for p_ref in meta.docling_parent_refs:
+            if p_ref not in _DOCLING_ROOT_REFS:
+                parent_ref_to_chunks.setdefault(p_ref, []).append(chunk.chunk_id)
+
+        if meta.headings:
+            section_to_chunks.setdefault(tuple(meta.headings), []).append(chunk.chunk_id)
+
+    total = len(chunks)
+    for idx, chunk in enumerate(chunks):
+        meta = chunk.metadata
+        meta.prev_chunk_id = chunks[idx - 1].chunk_id if idx > 0 else None
+        meta.next_chunk_id = chunks[idx + 1].chunk_id if idx + 1 < total else None
+
+        # Resolve parent_chunk_id from Docling parent_ref -> self_ref, or nearest parent heading section
+        resolved_parent: Optional[str] = meta.parent_chunk_id if preserve_existing_parent else None
+        if not resolved_parent:
+            for p_ref in meta.docling_parent_refs:
+                if p_ref in _DOCLING_ROOT_REFS:
+                    continue
+                target_cid = self_ref_to_chunk.get(p_ref)
+                if target_cid and target_cid != chunk.chunk_id:
+                    resolved_parent = target_cid
+                    break
+
+        if not resolved_parent and len(meta.headings) > 1:
+            for depth in range(len(meta.headings) - 1, 0, -1):
+                prefix = tuple(meta.headings[:depth])
+                for prev_idx in range(idx - 1, -1, -1):
+                    if tuple(chunks[prev_idx].metadata.headings) == prefix:
+                        resolved_parent = chunks[prev_idx].chunk_id
+                        break
+                if resolved_parent:
+                    break
+
+        meta.parent_chunk_id = resolved_parent
+
+        # Collect ordered unique related chunk IDs: parent, adjacent neighbors, shared Docling parent, section siblings
+        related: List[str] = []
+        seen = {chunk.chunk_id}
+
+        def _add_related(cid: Optional[str]) -> None:
+            if cid and cid not in seen and len(related) < max_related:
+                seen.add(cid)
+                related.append(cid)
+
+        _add_related(meta.parent_chunk_id)
+        _add_related(meta.prev_chunk_id)
+        _add_related(meta.next_chunk_id)
+
+        for p_ref in meta.docling_parent_refs:
+            if p_ref in _DOCLING_ROOT_REFS:
+                continue
+            for sib_cid in parent_ref_to_chunks.get(p_ref, []):
+                _add_related(sib_cid)
+
+        if meta.headings:
+            for sib_cid in section_to_chunks.get(tuple(meta.headings), []):
+                _add_related(sib_cid)
+
+        meta.related_chunk_ids = related
+
 
 def chunk_docling_document(
     dl_doc: DoclingDocument,
@@ -746,19 +939,21 @@ def chunk_docling_document(
                 captions = [str(c)
                             for c in raw_chunk.meta.captions if str(c).strip()]
 
-            # 4. Extract Page Numbers from Item Provenance
+            # 4. Extract Page Numbers and Docling Document Item Graph References
             # Adjust by page_offset if this document is a sliced sub-document batch
             page_set = set()
             doc_items_count = 0
-            if hasattr(raw_chunk, "meta") and getattr(raw_chunk.meta, "doc_items", None):
-                doc_items_count = len(raw_chunk.meta.doc_items)
-                for item in raw_chunk.meta.doc_items:
+            doc_items = getattr(raw_chunk.meta, "doc_items", None) if hasattr(raw_chunk, "meta") else None
+            if doc_items:
+                doc_items_count = len(doc_items)
+                for item in doc_items:
                     prov_list = getattr(item, "prov", None) or []
                     for p in prov_list:
                         p_no = getattr(p, "page_no", None)
                         if p_no is not None:
                             page_set.add(int(p_no) + page_offset)
 
+            item_rels = _extract_docling_item_relationships(doc_items)
             sorted_pages = sorted(list(page_set))
 
             # 5. Token Count Estimation via GeminiTokenEstimator
@@ -770,7 +965,7 @@ def chunk_docling_document(
                 except Exception:
                     pass
 
-            # 6. Build Structured Metadata
+            # 6. Build Structured Metadata with Docling relationship breadcrumbs
             meta = ChunkMetadata(
                 source_file=source_file or doc_name,
                 page_numbers=sorted_pages,
@@ -779,6 +974,11 @@ def chunk_docling_document(
                 num_tokens=num_tokens,
                 doc_items_count=doc_items_count,
                 is_contextualized=bool(contextualized_text != raw_text),
+                section_path=" > ".join(headings) if headings else None,
+                docling_self_refs=item_rels["self_refs"],
+                docling_parent_refs=item_rels["parent_refs"],
+                docling_child_refs=item_rels["child_refs"],
+                docling_labels=item_rels["labels"],
                 extra=extra_metadata or {},
             )
 
@@ -793,6 +993,8 @@ def chunk_docling_document(
                 )
             )
             idx += 1
+
+        _link_chunk_relationships(chunks)
 
         total_tokens = sum(c.metadata.num_tokens or 0 for c in chunks)
         avg_tokens = round(total_tokens / len(chunks), 2) if chunks else 0.0
@@ -1153,6 +1355,9 @@ def chunk_text(
             )
         )
 
+    if chunks:
+        _link_chunk_relationships(chunks)
+
     if enable_metadata_optimization and chunks:
         chunks = enrich_chunks_with_contextual_metadata(
             chunks=chunks,
@@ -1329,6 +1534,9 @@ def chunk_document(
                     extra_metadata=extra_metadata,
                 )
             )
+
+        if chunks:
+            _link_chunk_relationships(chunks, preserve_existing_parent=True)
 
         total_tokens = sum(c.metadata.num_tokens or 0 for c in chunks)
         token_list = [c.metadata.num_tokens or 0 for c in chunks]

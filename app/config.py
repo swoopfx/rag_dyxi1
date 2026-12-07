@@ -1,9 +1,15 @@
 import os
+from pathlib import Path
 from typing import Optional
 import urllib.parse
 from dotenv import load_dotenv
 
-load_dotenv()
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+_ENV_FILE = _PROJECT_ROOT / ".env"
+if _ENV_FILE.exists():
+    load_dotenv(dotenv_path=_ENV_FILE)
+else:
+    load_dotenv()
 
 
 class Settings:
@@ -15,6 +21,7 @@ class Settings:
     GROQ_FALLBACK_API_KEY = os.getenv("GROQ_FALLBACK_API_KEY")
     PORTKEY_API_KEY = os.getenv("PORTKEY_API_KEY")
     JINA_API_KEY = os.getenv("JINA_API_KEY") or os.getenv("JINA_AI_API_TOKEN")
+    COHERE_API_KEY = os.getenv("COHERE_API_KEY")
     BACKEND_URL = os.getenv("BACKEND_URL")
     JUDGE_GROQ = os.getenv("JUDGE_GROQ")
 
@@ -30,7 +37,7 @@ class Settings:
     MYSQL_HOST = os.getenv("MYSQL_HOST", "localhost")
     MYSQL_PORT = int(os.getenv("MYSQL_PORT", "3306"))
     MYSQL_USER = os.getenv("MYSQL_USER", "root")
-    MYSQL_PASSWORD = os.getenv("MYSQL_PASSWORD", "Oluwaseun1@")
+    MYSQL_PASSWORD = os.getenv("MYSQL_PASSWORD", "")
     MYSQL_DATABASE = os.getenv("MYSQL_DATABASE", "rag_metadata")
     MYSQL_URL = os.getenv("MYSQL_URL")  # Full override if provided
     SQLITE_FALLBACK_URL = os.getenv("SQLITE_FALLBACK_URL", "sqlite:///rag_nontextual_metadata.db")
@@ -49,6 +56,11 @@ class Settings:
     EMBEDDING_RPM_LIMIT = int(os.getenv("EMBEDDING_RPM_LIMIT", "600"))
     EMBEDDING_BATCH_SIZE = int(os.getenv("EMBEDDING_BATCH_SIZE", "32"))
     USE_FALLOUT_MODEL = os.getenv("USE_FALLOUT_MODEL", "false").lower() in ("true", "1", "yes")
+
+    # --- 5b. Cohere Reranker Configuration ---
+    COHERE_RERANK_MODEL = os.getenv("COHERE_RERANK_MODEL", "rerank-v4.0-pro")
+    COHERE_RERANK_TOP_N = int(os.getenv("COHERE_RERANK_TOP_N", "5"))
+    COHERE_RERANK_MAX_TOKENS_PER_DOC = int(os.getenv("COHERE_RERANK_MAX_TOKENS_PER_DOC", "4096"))
 
     # --- 6. Vision & Multimodal Model Configuration ---
     GEMINI_VISION_MODEL = os.getenv("GEMINI_VISION_MODEL", "gemini-flash-latest")
@@ -82,12 +94,13 @@ class Settings:
     LANGSMITH_ENDPOINT = os.getenv("LANGSMITH_ENDPOINT", "https://api.smith.langchain.com")
     LANGSMITH_API_KEY = os.getenv("LANGSMITH_API_KEY", "")
     LANGSMITH_PROJECT = os.getenv("LANGSMITH_PROJECT", "")
+    LANGCHAIN_API_KEY = os.getenv("LANGCHAIN_API_KEY", "")
 
     # --- 9. Metadata Optimization & Lightweight LLM Tagging ---
     ENABLE_METADATA_PREPENDING = os.getenv("ENABLE_METADATA_PREPENDING", "true").lower() in ("true", "1", "yes")
     ENABLE_LLM_CHUNK_TAGGING = os.getenv("ENABLE_LLM_CHUNK_TAGGING", "true").lower() in ("true", "1", "yes")
-    METADATA_EXTRACTION_MODEL = os.getenv("METADATA_EXTRACTION_MODEL", "gemini-3.5-flash-lite")
-    METADATA_EXTRACTION_FALLBACK_MODEL = os.getenv("METADATA_EXTRACTION_FALLBACK_MODEL", "gemini-3.1-flash-lite")
+    METADATA_EXTRACTION_MODEL = os.getenv("METADATA_EXTRACTION_MODEL", "gemini-3.1-flash-lite")
+    METADATA_EXTRACTION_FALLBACK_MODEL = os.getenv("METADATA_EXTRACTION_FALLBACK_MODEL", "gemini-2.5-flash-lite")
     METADATA_EXTRACTION_CONCURRENCY = int(os.getenv("METADATA_EXTRACTION_CONCURRENCY", "8"))
 
     def get_mysql_url(self, database_name: Optional[str] = None) -> str:

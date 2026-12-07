@@ -7,13 +7,13 @@ This guide documents the **three-layer data separation**, **bidirectional tracea
 ## 1. Dual-Store Contract: Layer 1 Vectors vs. Layer 2/3 Payloads
 
 1. **Layer 1 — Before Embedding (Dense Vector Similarity)**:
-   - [`chunker.py`](file:///c:/llm/RAG/app/ingestion/chunking/chunker.py) and [`metadata_optimizer.py`](file:///c:/llm/RAG/app/ingestion/metadata_optimizer.py) extract Layer 1 (`summary`, `contextualized_text`, `headings`, `domain_terminology`), Layer 2 (`age_band`, `neurotypes`, `cognitive_domains`, `support_focus`, `audience`, `doc_type`, `category`, `is_deprecated`), and Layer 3 (`entities`, `evidence_source`) signals and inherit document-level context across chunks and multimodal elements.
-   - [`format_prepended_chunk_text`](file:///c:/llm/RAG/app/ingestion/metadata_optimizer.py) injects **only Layer 1 semantic signals** (`headings`, `domain_terminology`, `summary`) directly into `chunk.embedding_text` and multimodal summaries before vectorization.
-2. **Layer 2 & Layer 3 — In Qdrant Payload (Hard Filtering + Verification)**:
-   - Qdrant payloads store `content_type` + Layer 2 (`age_band`, `neurotypes`, `cognitive_domains`, `support_focus`, `audience`, `doc_type`, `category`, `is_deprecated`) + Layer 3 (`document_id`, `chunk_id` or artifact ID, `source_file`, `page_numbers`, `entities`, `evidence_source`, `raw_text`) with `KEYWORD`, `INTEGER`, and `BOOL` payload indexes and **zero duplicated fields**.
+  - `[chunker.py](file:///c:/llm/RAG/app/ingestion/chunking/chunker.py)` and `[metadata_optimizer.py](file:///c:/llm/RAG/app/ingestion/metadata_optimizer.py)` extract Layer 1 (`summary`, `contextualized_text`, `headings`, `domain_terminology`), Layer 2 (`age_band`, `neurotypes`, `cognitive_domains`, `support_focus`, `audience`, `doc_type`, `category`, `is_deprecated`), and Layer 3 (`entities`, `evidence_source`) signals and inherit document-level context across chunks and multimodal elements.
+  - `[format_prepended_chunk_text](file:///c:/llm/RAG/app/ingestion/metadata_optimizer.py)` injects **only Layer 1 semantic signals** (`headings`, `domain_terminology`, `summary`) directly into `chunk.embedding_text` and multimodal summaries before vectorization.
+2. **Layer 2 & Layer 3 — In Qdrant Payload (via `TopLevelQdrantVectorStore`)**:
+  - `TopLevelQdrantVectorStore` (`langchain_qdrant.QdrantVectorStore`) stores `content_type`, `summary`, `prepended_metadata_header`, Layer 2 (`age_band`, `neurotypes`, `cognitive_domains`, `support_focus`, `audience`, `doc_type`, `category`, `is_deprecated`, `structured_metadata_text`), and Layer 3 (`document_id`, `chunk_id` or artifact ID, `source_file`, `page_numbers`, `entities`, `evidence_source`, `section_path`, `prev_chunk_id`, `next_chunk_id`, `parent_chunk_id`, `related_chunk_ids`, `docling_*`, `raw_text`) flat at the payload top level with `KEYWORD`, `INTEGER`, `BOOL`, and `TEXT` payload indexes and **zero duplicated alias fields**.
 3. **All Three Layers — In MySQL (Relational Record & Intact Artifact Store)**:
-   - `rag_chunk_metadata` persists Layer 1 (`summary`, `contextualized_text`, `headings_json`, `domain_terminology_json`), Layer 2 (`age_band`, `neurotypes_json`, `cognitive_domains_json`, `support_focus`, `audience`, `doc_type`, `category`, `is_deprecated`), Layer 3 (`document_id`, `chunk_id`, `source_file`, `page_numbers_json`, `entities_json`, `evidence_source`, `raw_text`), and `qdrant_point_id`.
-   - `rag_extracted_tables`, `rag_extracted_images`, and `rag_extracted_formulas` store intact Markdown/JSON tables, Gemini Vision image descriptions, and raw LaTeX equations.
+  - `rag_chunk_metadata` persists Layer 1 (`summary`, `contextualized_text`, `headings_json`, `domain_terminology_json`), Layer 2 (`age_band`, `neurotypes_json`, `cognitive_domains_json`, `support_focus`, `audience`, `doc_type`, `category`, `is_deprecated`), Layer 3 (`document_id`, `chunk_id`, `source_file`, `page_numbers_json`, `entities_json`, `evidence_source`, `raw_text`), and `qdrant_point_id`.
+  - `rag_extracted_tables`, `rag_extracted_images`, and `rag_extracted_formulas` store intact Markdown/JSON tables, Gemini Vision image descriptions, and raw LaTeX equations.
 
 ```mermaid
 sequenceDiagram
@@ -26,9 +26,9 @@ sequenceDiagram
 
     User->>Router: "What sensory-friendly process art helps a 4-year-old autistic child?"
     Router-->>Ret: semantic_query="sensory-friendly process art", metadata_filters={neurotype:"Autism", age_band:"2-6"}
-    Ret->>Qd: Cosine Search(embed_query, query_filter=build_qdrant_filter(metadata_filters))
-    Qd-->>Ret: Matched chunks & table/image summaries with chunk_id / table_id / image_id
-    Ret->>My: Hydrate intact tables, formulas, images, or chunk records by ID
+    Ret->>Qd: TopLevelQdrantVectorStore.similarity_search_with_score(query, filter=build_qdrant_filter(metadata_filters))
+    Qd-->>Ret: Matched (Document, score) hits with chunk_id / table_id / image_id / formula_id
+    Ret->>My: _hydrate_qdrant_hits() fetches intact tables, formulas, images, or chunk records by ID
     My-->>Ret: Pristine Markdown / LaTeX / visual descriptions
     Ret-->>User: Grounded context block with metadata references
 ```
@@ -53,6 +53,7 @@ Table names are configurable via `.env` (`TABLE_NAME_DOCUMENTS`, `TABLE_NAME_CHU
 ## 3. Targeting Collections, Indexes, Databases & Wipe Scopes
 
 ### 3.1 Database Initialization
+
 ```powershell
 # PowerShell (Windows) — default DB from .env or custom -Database
 .\scripts\setup_database.ps1
@@ -64,6 +65,7 @@ Table names are configurable via `.env` (`TABLE_NAME_DOCUMENTS`, `TABLE_NAME_CHU
 ```
 
 ### 3.2 Targeted Ingestion & Wiping
+
 ```powershell
 # Wipe both Qdrant collection + MySQL database and ingest DATA/true_data
 python -m app.ingestion.processor --wipe --sub-dir true_data --collection dyxi_stag --database rag_metadata
@@ -85,18 +87,23 @@ python -m app.ingestion.processor --recreate-indexes --collection dyxi_stag
 ```
 
 ### 3.3 Python API for Future `LLMQuery` & Auditing
+
 ```python
-from app.ingestion.processor import MySQLMetadataManager, QdrantVectorManager, retrieve_similar_chunks
+from app.ingestion.processor import (
+    MySQLMetadataManager,
+    create_qdrant_vector_store,
+    retrieve_similar_chunks,
+)
 
 db_mgr = MySQLMetadataManager(database_name="rag_metadata")
-qd_mgr = QdrantVectorManager(default_collection="dyxi_stag")
+vs = create_qdrant_vector_store(collection_name="dyxi_stag")
 
-# Hard-filtered vector retrieval + MySQL hydration (supports singular or list values)
+# Hard-filtered vector retrieval via langchain_qdrant.QdrantVectorStore + MySQL hydration
 hits = retrieve_similar_chunks(
     query="sensory-friendly process art activities",
     top_k=5,
     collection_name="dyxi_stag",
-    qdrant_manager=qd_mgr,
+    vector_store=vs,
     mysql_manager=db_mgr,
     exclude_deprecated=True,
     metadata_filters={
@@ -110,3 +117,5 @@ hits = retrieve_similar_chunks(
 chunks = db_mgr.query_chunks_by_metadata(neurotype="Autism", cognitive_domain="Tactile Processing", age_band="2-6", exclude_deprecated=True)
 exact_chunk = db_mgr.get_chunk_by_id(chunks[0]["chunk_id"]) if chunks else None
 ```
+
+&nbsp;

@@ -208,6 +208,15 @@ def test_processed_chunk_embedding_text_with_prepended_metadata():
         "page_numbers",
         "entities",
         "evidence_source",
+        "section_path",
+        "prev_chunk_id",
+        "next_chunk_id",
+        "parent_chunk_id",
+        "related_chunk_ids",
+        "docling_self_refs",
+        "docling_parent_refs",
+        "docling_child_refs",
+        "docling_labels",
         "raw_text",
     }
 
@@ -222,6 +231,7 @@ def test_processed_chunk_embedding_text_with_prepended_metadata():
 
     q_payload = chunk.to_qdrant_payload(document_id="doc-safe-prompt")
     assert q_payload["prepended_metadata_header"] == chunk.metadata.prepended_metadata_header
+    assert q_payload["summary"] == metadata.summary
     assert "Autism" in q_payload["structured_metadata_text"]
     assert "CDC" in q_payload["structured_metadata_text"]
     assert q_payload["neurotypes"] == ["Autism", "Neurodivergent"]
@@ -239,7 +249,6 @@ def test_processed_chunk_embedding_text_with_prepended_metadata():
         "qdrant_point_id",
         "mysql_table",
         "mysql_chunk_ref",
-        "summary",
         "contextualized_text",
         "headings",
         "domain_terminology",
@@ -292,10 +301,17 @@ def test_fallback_heuristic_tags_multi_neurotype_and_specific_cognitive_domains(
 
 
 def test_extract_chunk_tags_with_mocked_llm():
-    """Verify extract_chunk_tags_with_llm parses 3-layer educational/neuroscience output."""
+    """Verify extract_chunk_tags_with_llm requests and preserves a detailed 2-4 sentence LLM summary and 3-layer fields."""
+    detailed_summary = (
+        "According to NAEYC guidance, optional and choice-driven tactile art supports sensory regulation "
+        "in autistic children aged 2-6 without triggering tactile defensiveness or overstimulation. "
+        "Caregivers should scaffold engagement within the child's Zone of Proximal Development (ZPD) by "
+        "offering low-pressure material choices and respecting refusal rather than forcing touch. "
+        "Observations from process art remain non-diagnostic reflections rather than clinical assessments."
+    )
     mock_payload = _LLMChunkMetadataExtraction(
         domain_terminology=["Tactile Defensiveness", "Sensory Modulation"],
-        summary="Optional, choice-driven tactile art supports sensory regulation without overstimulation.",
+        summary=detailed_summary,
         age_band="2-6",
         neurotypes=["Autism", "Sensory Processing"],
         cognitive_domains=["Tactile Processing", "Emotional Regulation", "Self-Directed Autonomy"],
@@ -308,11 +324,14 @@ def test_extract_chunk_tags_with_mocked_llm():
         evidence_source="NAEYC",
     )
 
+    captured_kwargs = {}
+
     class MockInteraction:
         output_text = mock_payload.model_dump_json()
 
     class MockInteractionsService:
         def create(self, **kwargs):
+            captured_kwargs.update(kwargs)
             return MockInteraction()
 
     class MockGenAIClient:
@@ -327,6 +346,8 @@ def test_extract_chunk_tags_with_mocked_llm():
             api_key="mock-api-key",
         )
 
+        assert "2-4 sentence" in captured_kwargs["input"]
+        assert extracted.summary == detailed_summary
         assert extracted.domain_terminology == ["Tactile Defensiveness", "Sensory Modulation"]
         assert extracted.neurotypes == ["Autism", "Sensory Processing"]
         assert extracted.age_band == "2-6"
@@ -336,6 +357,22 @@ def test_extract_chunk_tags_with_mocked_llm():
         assert "NAEYC" in extracted.entities
         assert extracted.evidence_source == "NAEYC"
         assert extracted.is_deprecated is False
+
+    # Verify fallback heuristic builds a multi-sentence detailed summary instead of a 140-char stub
+    multi_sentence_text = (
+        "Prefrontal cortex maturation in ADHD learners aged 6-12 influences working memory and inhibitory control. "
+        "Predictable visual schedules and chunked task instructions lower cognitive load during transitions. "
+        "Caregivers and educators can pair co-regulation prompts with brief sensory breaks to sustain engagement."
+    )
+    fallback_tags = _fallback_heuristic_tags(
+        multi_sentence_text,
+        document_title="Executive_Function_Support.md",
+        headings=["Executive Function", "Transition Supports"],
+    )
+    assert fallback_tags.summary is not None
+    assert len(fallback_tags.summary) > 140
+    assert "working memory" in fallback_tags.summary.lower()
+    assert "visual schedules" in fallback_tags.summary.lower()
 
 
 def test_batch_extract_and_prepend_chunks():
@@ -433,8 +470,9 @@ def test_chunker_extracts_prepends_and_inherits_document_context():
 
 
 def test_processor_embed_step_payload_references():
-    """Verify LangChainIngestionWorkflow embeds Layer 1 and writes deduplicated Layer 2/3 Qdrant payload."""
-    from app.ingestion.processor import LangChainIngestionWorkflow
+    """Verify LangChainIngestionWorkflow prepares Layer 1 Documents and deduplicated Layer 2/3 metadata."""
+    from qdrant_client import QdrantClient
+    from app.ingestion.processor import LangChainIngestionWorkflow, create_qdrant_vector_store
     from app.ingestion.loader.load import MultimodalDocument
 
     doc = MultimodalDocument(
@@ -445,49 +483,55 @@ def test_processor_embed_step_payload_references():
         metadata={"title": "ADHD Scaffolding Guide"},
     )
 
+    vs = create_qdrant_vector_store(
+        collection_name="test_payload_col",
+        client=QdrantClient(":memory:"),
+    )
     workflow = LangChainIngestionWorkflow(
+        vector_store=vs,
         enable_metadata_prepending=True,
         enable_llm_tagging=False,
     )
 
-    with patch("app.ingestion.processor.embed_texts", return_value=[[0.1] * 768]):
-        state = {
-            "document": doc,
-            "file_path": "ADHD_Scaffolding_Guide.md",
-            "start_time": 0.0,
-        }
-        chunked_state = workflow._chunk_step(state)
-        embedded_state = workflow._embed_step(chunked_state)
+    state = {
+        "document": doc,
+        "file_path": "ADHD_Scaffolding_Guide.md",
+        "start_time": 0.0,
+    }
+    chunked_state = workflow._chunk_step(state)
+    prepared_state = workflow._prepare_documents_step(chunked_state)
 
-        entries = embedded_state["entries_to_index"]
-        assert len(entries) > 0
-        text_entry = next(e for e in entries if e.content_type == "text")
+    docs = prepared_state["documents_to_index"]
+    assert len(docs) > 0
+    text_doc = next(d for d in docs if d.metadata.get("content_type") == "text")
 
-        assert "[Semantic Context |" in text_entry.text_to_embed
-        assert "Domain Terminology:" in text_entry.text_to_embed
-        assert "working memory" in text_entry.text_to_embed.lower()
-        assert "Summary:" in text_entry.text_to_embed
-        assert "Neurotypes:" not in text_entry.text_to_embed
+    assert "[Semantic Context |" in text_doc.page_content
+    assert "Domain Terminology:" in text_doc.page_content
+    assert "working memory" in text_doc.page_content.lower()
+    assert "Summary:" in text_doc.page_content
+    assert "Neurotypes:" not in text_doc.page_content
 
-        payload = text_entry.payload
-        assert "ADHD" in payload["neurotypes"]
-        assert "Executive Function" in payload["cognitive_domains"]
-        assert "Working Memory" in payload["cognitive_domains"]
-        assert "Inhibitory Control" in payload["cognitive_domains"]
-        assert isinstance(payload["entities"], list)
-        assert "evidence_source" in payload
-        assert payload["is_deprecated"] is False
-        assert "raw_text" in payload
-        assert payload["prepended_metadata_header"] is not None
-        assert payload["prepended_metadata_header"].startswith("[Semantic Context |")
-        assert "ADHD" in payload["structured_metadata_text"]
-        assert "Working Memory" in payload["structured_metadata_text"]
-        assert "structured_metadata" not in payload
+    payload = text_doc.metadata
+    assert "ADHD" in payload["neurotypes"]
+    assert "Executive Function" in payload["cognitive_domains"]
+    assert "Working Memory" in payload["cognitive_domains"]
+    assert "Inhibitory Control" in payload["cognitive_domains"]
+    assert isinstance(payload["entities"], list)
+    assert "evidence_source" in payload
+    assert payload["is_deprecated"] is False
+    assert "raw_text" in payload
+    assert payload["prepended_metadata_header"] is not None
+    assert payload["prepended_metadata_header"].startswith("[Semantic Context |")
+    assert isinstance(payload["summary"], str) and len(payload["summary"]) > 20
+    assert "ADHD" in payload["structured_metadata_text"]
+    assert "Working Memory" in payload["structured_metadata_text"]
+    assert "structured_metadata" not in payload
 
 
 def test_multimodal_elements_inherit_metadata_and_prepend():
-    """Verify table, image, and formula summary vectors embed Layer 1 and attach Layer 2/3 payload without duplicates."""
-    from app.ingestion.processor import LangChainIngestionWorkflow
+    """Verify table, image, and formula summary Documents embed Layer 1 and attach Layer 2/3 metadata without duplicates."""
+    from qdrant_client import QdrantClient
+    from app.ingestion.processor import LangChainIngestionWorkflow, create_qdrant_vector_store
     from app.ingestion.loader.load import (
         ExtractedFormula,
         ExtractedImage,
@@ -530,73 +574,79 @@ def test_multimodal_elements_inherit_metadata_and_prepend():
         ],
     )
 
+    vs = create_qdrant_vector_store(
+        collection_name="test_mm_col",
+        client=QdrantClient(":memory:"),
+    )
     workflow = LangChainIngestionWorkflow(
+        vector_store=vs,
         enable_metadata_prepending=True,
         enable_llm_tagging=False,
     )
 
-    with patch("app.ingestion.processor.embed_texts", return_value=[[0.1] * 768] * 4):
-        state = {
-            "document": doc,
-            "file_path": "Autism_Ages_2_6_Sensory_Notes.md",
-            "start_time": 0.0,
-        }
-        chunked_state = workflow._chunk_step(state)
-        embedded_state = workflow._embed_step(chunked_state)
+    state = {
+        "document": doc,
+        "file_path": "Autism_Ages_2_6_Sensory_Notes.md",
+        "start_time": 0.0,
+    }
+    chunked_state = workflow._chunk_step(state)
+    prepared_state = workflow._prepare_documents_step(chunked_state)
 
-        entries = embedded_state["entries_to_index"]
-        by_type = {e.content_type: e for e in entries}
-        assert {"text", "table_summary", "image_summary", "formula_summary"} <= set(by_type.keys())
+    docs = prepared_state["documents_to_index"]
+    by_type = {d.metadata["content_type"]: d for d in docs}
+    assert {"text", "table_summary", "image_summary", "formula_summary"} <= set(by_type.keys())
 
-        for ctype in ("table_summary", "image_summary", "formula_summary"):
-            entry = by_type[ctype]
-            assert "[Semantic Context |" in entry.text_to_embed
-            assert "Headings:" in entry.text_to_embed
-            assert "Domain Terminology:" in entry.text_to_embed
-            assert "Summary:" not in entry.text_to_embed  # raw_summary already is the summary
-            assert "Autism" in entry.payload["neurotypes"]
-            assert entry.payload["age_band"] == "2-6"
-            assert "raw_text" in entry.payload
-            assert "evidence_source" in entry.payload
-            assert "structured_metadata" not in entry.payload
-            assert entry.payload["prepended_metadata_header"] is not None
-            assert entry.payload["prepended_metadata_header"].startswith("[Semantic Context |")
-            assert "Autism" in entry.payload["structured_metadata_text"]
+    for ctype in ("table_summary", "image_summary", "formula_summary"):
+        doc_item = by_type[ctype]
+        assert "[Semantic Context |" in doc_item.page_content
+        assert "Headings:" in doc_item.page_content
+        assert "Domain Terminology:" in doc_item.page_content
+        assert "Summary:" not in doc_item.page_content  # raw_summary already is the summary
+        assert "Autism" in doc_item.metadata["neurotypes"]
+        assert doc_item.metadata["age_band"] == "2-6"
+        assert "raw_text" in doc_item.metadata
+        assert "evidence_source" in doc_item.metadata
+        assert "structured_metadata" not in doc_item.metadata
+        assert doc_item.metadata["prepended_metadata_header"] is not None
+        assert doc_item.metadata["prepended_metadata_header"].startswith("[Semantic Context |")
+        assert isinstance(doc_item.metadata["summary"], str) and len(doc_item.metadata["summary"]) > 10
+        assert "Autism" in doc_item.metadata["structured_metadata_text"]
 
 
 def test_retrieve_similar_chunks_with_metadata_filters_and_reference_context():
-    """Verify retrieve_similar_chunks maps singular/plural filters and hydrates Layer 1 from MySQL when omitted in Qdrant."""
+    """Verify retrieve_similar_chunks maps singular/plural filters via QdrantVectorStore and hydrates Layer 1 from MySQL."""
+    from langchain_core.documents import Document
     from app.ingestion.processor import retrieve_similar_chunks
 
-    mock_hit_point = MagicMock()
-    mock_hit_point.id = "point-123"
-    mock_hit_point.score = 0.92
-    mock_hit_point.payload = {
-        "content_type": "text",
-        "document_id": "doc-research-001",
-        "chunk_id": "research_notes.md#chunk_00000",
-        "source_file": "research_notes.md",
-        "page_numbers": [1],
-        "neurotypes": ["Autism", "Sensory Processing"],
-        "age_band": "2-6",
-        "cognitive_domains": ["Tactile Processing", "Self-Directed Autonomy"],
-        "support_focus": "Process Art",
-        "audience": "Caregiver",
-        "doc_type": "Research Notes",
-        "category": "Sensory Regulation",
-        "entities": ["NAEYC", "Vygotsky", "CDC"],
-        "evidence_source": "NAEYC",
-        "is_deprecated": False,
-        "raw_text": "Process art emphasizes choice-driven exploration without predetermined products.",
-        "model_used": "gemini-embedding-2",
-    }
+    mock_doc = Document(
+        page_content="Process art emphasizes choice-driven exploration without predetermined products.",
+        metadata={
+            "_id": "point-123",
+            "_collection_name": "dyxi_stag",
+            "content_type": "text",
+            "document_id": "doc-research-001",
+            "chunk_id": "research_notes.md#chunk_00000",
+            "source_file": "research_notes.md",
+            "page_numbers": [1],
+            "neurotypes": ["Autism", "Sensory Processing"],
+            "age_band": "2-6",
+            "cognitive_domains": ["Tactile Processing", "Self-Directed Autonomy"],
+            "support_focus": "Process Art",
+            "audience": "Caregiver",
+            "doc_type": "Research Notes",
+            "category": "Sensory Regulation",
+            "entities": ["NAEYC", "Vygotsky", "CDC"],
+            "evidence_source": "NAEYC",
+            "is_deprecated": False,
+            "raw_text": "Process art emphasizes choice-driven exploration without predetermined products.",
+            "model_used": "gemini-embedding-2",
+        },
+    )
 
-    mock_search_res = MagicMock()
-    mock_search_res.points = [mock_hit_point]
-
-    mock_qd_mgr = MagicMock()
-    mock_qd_mgr.client.query_points.return_value = mock_search_res
-    mock_qd_mgr.collection_name = "dyxi_stag"
+    mock_vs = MagicMock()
+    mock_vs.collection_name = "dyxi_stag"
+    mock_vs.embeddings = MagicMock()
+    mock_vs.similarity_search_with_score.return_value = [(mock_doc, 0.92)]
 
     mock_mysql_mgr = MagicMock()
     mock_mysql_mgr.get_chunk_by_id.return_value = {
@@ -608,56 +658,63 @@ def test_retrieve_similar_chunks_with_metadata_filters_and_reference_context():
     }
     mock_mysql_mgr.get_session.return_value.__enter__.return_value.query.return_value.filter.return_value.all.return_value = []
 
-    with patch("app.ingestion.processor.embed_query", return_value=[0.05] * 768):
-        hits = retrieve_similar_chunks(
-            query="open-ended process art activities",
-            top_k=1,
-            qdrant_manager=mock_qd_mgr,
-            mysql_manager=mock_mysql_mgr,
-            category="Sensory Regulation",
-            exclude_deprecated=True,
-            entity="NAEYC",
-            metadata_filters={"neurotype": "Autism", "age_band": "2-6", "cognitive_domain": "Tactile Processing"},
-        )
+    hits = retrieve_similar_chunks(
+        query="open-ended process art activities",
+        top_k=1,
+        vector_store=mock_vs,
+        mysql_manager=mock_mysql_mgr,
+        category="Sensory Regulation",
+        exclude_deprecated=True,
+        entity="NAEYC",
+        metadata_filters={"neurotype": "Autism", "age_band": "2-6", "cognitive_domain": "Tactile Processing"},
+    )
 
-        call_kwargs = mock_qd_mgr.client.query_points.call_args.kwargs
-        q_filter = call_kwargs.get("query_filter")
-        assert q_filter is not None
-        assert len(q_filter.must) == 6  # neurotypes, age_band, cognitive_domains, is_deprecated, category, entities
-        cond_keys = {c.key for c in q_filter.must}
-        assert {"neurotypes", "cognitive_domains", "age_band", "is_deprecated", "category", "entities"} <= cond_keys
+    call_kwargs = mock_vs.similarity_search_with_score.call_args.kwargs
+    q_filter = call_kwargs.get("filter")
+    assert q_filter is not None
+    assert len(q_filter.must) == 6  # neurotypes, age_band, cognitive_domains, is_deprecated, category, entities
+    cond_keys = {c.key for c in q_filter.must}
+    assert {"neurotypes", "cognitive_domains", "age_band", "is_deprecated", "category", "entities"} <= cond_keys
 
-        assert len(hits) == 1
-        hit = hits[0]
-        assert hit["neurotypes"] == ["Autism", "Sensory Processing"]
-        assert hit["cognitive_domains"] == ["Tactile Processing", "Self-Directed Autonomy"]
-        assert hit["age_band"] == "2-6"
-        assert hit["category"] == "Sensory Regulation"
-        assert hit["evidence_source"] == "NAEYC"
-        assert hit["summary"] == "Open-ended process art supports autonomy and sensory comfort."
-        assert hit["domain_terminology"] == ["Process Art", "Tactile Defensiveness"]
-        assert "NAEYC" in hit["entities"]
+    assert len(hits) == 1
+    hit = hits[0]
+    assert hit["neurotypes"] == ["Autism", "Sensory Processing"]
+    assert hit["cognitive_domains"] == ["Tactile Processing", "Self-Directed Autonomy"]
+    assert hit["age_band"] == "2-6"
+    assert hit["category"] == "Sensory Regulation"
+    assert hit["evidence_source"] == "NAEYC"
+    assert hit["summary"] == "Open-ended process art supports autonomy and sensory comfort."
+    assert hit["domain_terminology"] == ["Process Art", "Tactile Defensiveness"]
+    assert "NAEYC" in hit["entities"]
 
-        llm_context = hit["formatted_context_for_llm"]
-        assert "### [PASSAGE] research_notes.md#chunk_00000" in llm_context
-        assert "Neurotypes: Autism, Sensory Processing" in llm_context
-        assert "Cognitive Domains: Tactile Processing, Self-Directed Autonomy" in llm_context
-        assert "Evidence Source: NAEYC" in llm_context
-        assert "Age Band: 2-6" in llm_context
+    llm_context = hit["formatted_context_for_llm"]
+    assert "### [PASSAGE] research_notes.md#chunk_00000" in llm_context
+    assert "Neurotypes: Autism, Sensory Processing" in llm_context
+    assert "Cognitive Domains: Tactile Processing, Self-Directed Autonomy" in llm_context
+    assert "Evidence Source: NAEYC" in llm_context
+    assert "Age Band: 2-6" in llm_context
 
 
 def test_mysql_chunk_storage_and_qdrant_hard_filtering(tmp_path):
-    """End-to-end verification of 3-layer MySQL storage, hard-filtered retrieval, and BM25 structured metadata search."""
+    """End-to-end verification of 3-layer MySQL storage, hard-filtered retrieval via QdrantVectorStore, and BM25 structured metadata search."""
+    from langchain_core.embeddings import Embeddings
     from qdrant_client import QdrantClient
     from app.ingestion.loader.load import ExtractedTable, MultimodalDocument
     from app.ingestion.processor import (
         LangChainIngestionWorkflow,
         MySQLMetadataManager,
-        QdrantVectorManager,
         build_qdrant_filter,
+        create_qdrant_vector_store,
         retrieve_similar_chunks,
         search_structured_metadata_bm25,
     )
+
+    class FakeEmbeddings(Embeddings):
+        def embed_documents(self, texts):
+            return [[0.5, 0.5, 0.5, 0.5] for _ in texts]
+
+        def embed_query(self, text):
+            return [0.5, 0.5, 0.5, 0.5]
 
     # Verify build_qdrant_filter maps both singular and multi-value keys to Qdrant array fields
     qf = build_qdrant_filter({
@@ -676,11 +733,12 @@ def test_mysql_chunk_storage_and_qdrant_hard_filtering(tmp_path):
     db_path = tmp_path / "test_neuro_rag.db"
     mysql_mgr = MySQLMetadataManager(database_url=f"sqlite:///{db_path}")
 
-    qd_mgr = QdrantVectorManager.__new__(QdrantVectorManager)
-    qd_mgr.endpoint = None
-    qd_mgr.api_key = None
-    qd_mgr.collection_name = "test_col"
-    qd_mgr.client = QdrantClient(":memory:")
+    vs = create_qdrant_vector_store(
+        collection_name="test_col",
+        client=QdrantClient(":memory:"),
+        embedding=FakeEmbeddings(),
+        dimension=4,
+    )
 
     doc_autism_adhd = MultimodalDocument(
         file_path=str(tmp_path / "Autism_ADHD_Ages_2_6_Sensory.md"),
@@ -714,21 +772,19 @@ def test_mysql_chunk_storage_and_qdrant_hard_filtering(tmp_path):
 
     workflow = LangChainIngestionWorkflow(
         mysql_manager=mysql_mgr,
-        qdrant_manager=qd_mgr,
+        vector_store=vs,
         collection_name="test_col",
+        dimension=4,
         enable_metadata_prepending=True,
         enable_llm_tagging=False,
     )
+    assert workflow.vector_store is vs
 
-    def _fake_embed(texts, **kwargs):
-        return [[0.5, 0.5, 0.5, 0.5] for _ in texts]
-
-    with patch("app.ingestion.processor.embed_texts", side_effect=_fake_embed):
-        for d in (doc_autism_adhd, doc_dyslexia):
-            s0 = {"document": d, "file_path": d.file_path, "start_time": 0.0}
-            s1 = workflow._chunk_step(s0)
-            s2 = workflow._embed_step(s1)
-            workflow._store_step(s2)
+    for d in (doc_autism_adhd, doc_dyslexia):
+        s0 = {"document": d, "file_path": d.file_path, "start_time": 0.0}
+        s1 = workflow._chunk_step(s0)
+        s2 = workflow._prepare_documents_step(s1)
+        workflow._store_step(s2)
 
     # Verify MySQL rag_chunk_metadata matches SECOND neurotype ("ADHD") and secondary cognitive domain ("Working Memory")!
     adhd_rows = mysql_mgr.query_chunks_by_metadata(neurotype="ADHD", cognitive_domain="Working Memory")
@@ -746,15 +802,14 @@ def test_mysql_chunk_storage_and_qdrant_hard_filtering(tmp_path):
     assert "Semantic Context" not in fetched_chunk["raw_text"]
 
     # Simulate future LLMQuery router filtering by secondary neurotype + secondary cognitive domain:
-    with patch("app.ingestion.processor.embed_query", return_value=[0.5, 0.5, 0.5, 0.5]):
-        hits = retrieve_similar_chunks(
-            query="sensory-friendly process art activities",
-            top_k=5,
-            collection_name="test_col",
-            qdrant_manager=qd_mgr,
-            mysql_manager=mysql_mgr,
-            metadata_filters={"neurotype": "ADHD", "cognitive_domain": "Working Memory", "age_band": "2-6"},
-        )
+    hits = retrieve_similar_chunks(
+        query="sensory-friendly process art activities",
+        top_k=5,
+        collection_name="test_col",
+        vector_store=vs,
+        mysql_manager=mysql_mgr,
+        metadata_filters={"neurotype": "ADHD", "cognitive_domain": "Working Memory", "age_band": "2-6"},
+    )
 
     assert len(hits) == 2  # 1 text chunk + 1 table summary for doc_autism_adhd; Dyslexia 6-12 excluded!
     assert all("ADHD" in h["neurotypes"] and "Working Memory" in h["cognitive_domains"] for h in hits)
@@ -772,7 +827,7 @@ def test_mysql_chunk_storage_and_qdrant_hard_filtering(tmp_path):
         query="NAEYC Tactile Processing ADHD",
         top_k=5,
         collection_name="test_col",
-        qdrant_manager=qd_mgr,
+        vector_store=vs,
         mysql_manager=mysql_mgr,
         exclude_deprecated=True,
     )
@@ -781,8 +836,120 @@ def test_mysql_chunk_storage_and_qdrant_hard_filtering(tmp_path):
     assert "ADHD" in bm25_hits[0]["neurotypes"]
     assert "NAEYC" in bm25_hits[0]["structured_metadata_text"]
 
+    # Guard edge cases: empty query or non-positive top_k return [] safely
+    assert retrieve_similar_chunks("   ", top_k=5, vector_store=vs, mysql_manager=mysql_mgr) == []
+    assert retrieve_similar_chunks("sensory", top_k=0, vector_store=vs, mysql_manager=mysql_mgr) == []
+    assert search_structured_metadata_bm25("ADHD", top_k=0, vector_store=vs, mysql_manager=mysql_mgr) == []
+
     wipe_stats = mysql_mgr.wipe_all_data()
     assert wipe_stats["chunks_deleted"] == 2
+
+
+def test_lower_google_model_and_docling_chunk_relationships(tmp_path):
+    """Verify lower Google model defaults ('gemini-3.1-flash-lite' / 'gemini-2.5-flash-lite') and Docling relationship breadcrumbs."""
+    from docling_core.types.doc import DoclingDocument, DocItemLabel, GroupLabel
+    from app.config import settings
+    from app.ingestion.chunking.chunker import chunk_document
+    from app.ingestion.processor import MySQLMetadataManager
+
+    assert settings.METADATA_EXTRACTION_MODEL == "gemini-3.1-flash-lite"
+    assert settings.METADATA_EXTRACTION_FALLBACK_MODEL == "gemini-2.5-flash-lite"
+
+    attempted_models = []
+
+    class MockInteractionsService:
+        def create(self, **kwargs):
+            attempted_models.append(kwargs.get("model"))
+            raise RuntimeError("Simulated primary failure to verify fallback order")
+
+    class MockGenAIClient:
+        def __init__(self, *args, **kwargs):
+            self.interactions = MockInteractionsService()
+
+    with patch("app.ingestion.metadata_optimizer.genai") as mock_genai:
+        mock_genai.Client = MockGenAIClient
+        extract_chunk_tags_with_llm(
+            chunk_text="Visual schedules reduce working memory demands during classroom transitions.",
+            document_title="Executive_Support.md",
+            api_key="mock-api-key",
+        )
+
+    assert attempted_models == ["gemini-3.1-flash-lite", "gemini-2.5-flash-lite"]
+
+    # Verify Docling HybridChunker captures self_ref, parent.cref, labels, headings & inter-chunk breadcrumbs
+    dl_doc = DoclingDocument(name="docling_rel_guide.md")
+    h1 = dl_doc.add_heading(text="Chapter 1: Executive Function")
+    g1 = dl_doc.add_group(label=GroupLabel.LIST, parent=h1)
+    dl_doc.add_list_item(
+        text="Step 1: Visual schedules lower cognitive load for ADHD learners aged 6-12.",
+        parent=g1,
+    )
+    dl_doc.add_list_item(
+        text="Step 2: Co-regulation prompts ease transitions.",
+        parent=g1,
+    )
+    h2 = dl_doc.add_heading(text="1.1 Sensory Transition Strategies", level=2, parent=h1)
+    dl_doc.add_text(
+        label=DocItemLabel.PARAGRAPH,
+        text="A quiet pause space helps modulate tactile and auditory sensory input safely.",
+        parent=h2,
+    )
+
+    chunks = chunk_document(
+        dl_doc,
+        max_tokens=120,
+        enable_metadata_optimization=True,
+        enable_llm_tagging=False,
+    )
+    assert len(chunks) == 2
+
+    c0, c1 = chunks[0], chunks[1]
+    assert c0.metadata.section_path == "Chapter 1: Executive Function"
+    assert c1.metadata.section_path == "Chapter 1: Executive Function > 1.1 Sensory Transition Strategies"
+
+    # Sequential neighbor links
+    assert c0.metadata.prev_chunk_id is None
+    assert c0.metadata.next_chunk_id == c1.chunk_id
+    assert c1.metadata.prev_chunk_id == c0.chunk_id
+    assert c1.metadata.next_chunk_id is None
+
+    # Heading parent link (c1 is subsection under c0's Chapter 1 heading)
+    assert c1.metadata.parent_chunk_id == c0.chunk_id
+    assert c1.chunk_id in c0.metadata.related_chunk_ids
+    assert c0.chunk_id in c1.metadata.related_chunk_ids
+
+    # Docling item pointer breadcrumbs
+    assert "#/texts/1" in c0.metadata.docling_self_refs
+    assert "#/groups/0" in c0.metadata.docling_parent_refs
+    assert "list_item" in c0.metadata.docling_labels
+    assert "#/texts/3" in c1.metadata.docling_parent_refs
+    assert "paragraph" in c1.metadata.docling_labels
+
+    # Qdrant payload, LangChain Document, and MySQL persistence preserve breadcrumbs without duplicates
+    q_payload = c1.to_qdrant_payload(document_id="doc-rel-001")
+    assert q_payload["section_path"] == c1.metadata.section_path
+    assert q_payload["prev_chunk_id"] == c0.chunk_id
+    assert q_payload["parent_chunk_id"] == c0.chunk_id
+    assert c0.chunk_id in q_payload["related_chunk_ids"]
+    assert "#/texts/3" in q_payload["docling_parent_refs"]
+    assert "chunk_relationships" not in q_payload
+
+    lc_doc = c1.to_langchain_document()
+    assert lc_doc.metadata["prev_chunk_id"] == c0.chunk_id
+    assert lc_doc.metadata["docling_labels"] == ["paragraph"]
+
+    db_path = tmp_path / "test_docling_rels.db"
+    mysql_mgr = MySQLMetadataManager(database_url=f"sqlite:///{db_path}")
+    stored_count = mysql_mgr.store_document_chunks("doc-rel-001", chunks)
+    assert stored_count == 2
+    persisted = mysql_mgr.get_chunk_by_id(c1.chunk_id)
+    assert persisted is not None
+    assert persisted["section_path"] == c1.metadata.section_path
+    assert persisted["prev_chunk_id"] == c0.chunk_id
+    assert persisted["parent_chunk_id"] == c0.chunk_id
+    assert c0.chunk_id in persisted["related_chunk_ids"]
+    assert "#/texts/3" in persisted["docling_parent_refs"]
+    assert persisted["docling_labels"] == ["paragraph"]
 
 
 if __name__ == "__main__":

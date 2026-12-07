@@ -18,48 +18,51 @@ When a future query-time `LLMQuery` router splits a user prompt into structured 
 standard naive chunking loses document-level context across paragraphs, while mixing filter tags or duplicated fields into raw text pollutes embeddings and bloats payloads. This system solves both problems using a **three-layer non-duplicated contract**:
 
 1. **Layer 1 — Semantic Embedding Before Vectorization** ([chunker.py](file:///c:/llm/RAG/app/ingestion/chunking/chunker.py), [metadata_optimizer.py](file:///c:/llm/RAG/app/ingestion/metadata_optimizer.py)):
-   - [`chunk_document`](file:///c:/llm/RAG/app/ingestion/chunking/chunker.py#L1120) and [`chunk_text`](file:///c:/llm/RAG/app/ingestion/chunking/chunker.py#L931) run [`enrich_chunks_with_contextual_metadata`](file:///c:/llm/RAG/app/ingestion/chunking/chunker.py#L906) by default (`enable_metadata_optimization=True`, `enable_prepending=True`).
-   - Extracts document-level context once ([`extract_document_level_tags`](file:///c:/llm/RAG/app/ingestion/metadata_optimizer.py#L745)) and merges it with chunk-level / element-level tags ([`merge_metadata_tags`](file:///c:/llm/RAG/app/ingestion/metadata_optimizer.py#L315)), so attributes like `neurotypes=["Autism", "ADHD"]`, `cognitive_domains=["Tactile Processing", "Emotional Regulation"]`, or `age_band="2-6"` propagate even to chunks, tables, images, and formulas that do not repeat them locally.
-   - [`format_prepended_chunk_text`](file:///c:/llm/RAG/app/ingestion/metadata_optimizer.py) injects **only Layer 1 signals** (`headings`, `domain_terminology`, `summary`) around `contextualized_text` inside `chunk.prepended_text` (`chunk.embedding_text`):
+   - [chunk_document](file:///c:/llm/RAG/app/ingestion/chunking/chunker.py#L1380) and [chunk_text](file:///c:/llm/RAG/app/ingestion/chunking/chunker.py#L1202) run [enrich_chunks_with_contextual_metadata](file:///c:/llm/RAG/app/ingestion/chunking/chunker.py#L1175) by default (`enable_metadata_optimization=True`, `enable_prepending=True`).
+   - Extracts document-level context once ([extract_document_level_tags](file:///c:/llm/RAG/app/ingestion/metadata_optimizer.py#L885)) and merges it with chunk-level / element-level tags ([merge_metadata_tags](file:///c:/llm/RAG/app/ingestion/metadata_optimizer.py#L345)), so attributes like `neurotypes=["Autism", "ADHD"]`, `cognitive_domains=["Tactile Processing", "Emotional Regulation"]`, or `age_band="2-6"` propagate even to chunks, tables, images, and formulas that do not repeat them locally.
+   - `format_prepended_chunk_text` injects **only Layer 1 signals** (`headings`, `domain_terminology`, `summary`) around `contextualized_text` inside `chunk.prepended_text` (`chunk.embedding_text`):
      ```text
      [Semantic Context | Headings: Open-ended process art | Domain Terminology: sensory modulation, tactile defensiveness, open-ended process art | Summary: NAEYC describes process art as choice-driven and open-ended.]
 
      Open-ended process art NAEYC describes process art as choice-driven and open-ended...
      ```
    - Layer 2 filter tags (`neurotypes`, `age_band`, `is_deprecated`, etc.) and Layer 3 identifiers (`source_file`, `chunk_id`) are omitted from the embedded string so vector similarity reflects pure semantic meaning.
-
-2. **Layer 2 (Structured Filters) & Layer 3 (Traceability & Evidence) in Qdrant** ([processor.py](file:///c:/llm/RAG/app/ingestion/processor.py)):
-   - [`ProcessedChunk.to_qdrant_payload`](file:///c:/llm/RAG/app/ingestion/chunking/chunker.py) stores `content_type` + Layer 2 (`age_band`, `neurotypes`, `cognitive_domains`, `support_focus`, `audience`, `doc_type`, `category`, `is_deprecated`) + Layer 3 (`document_id`, `chunk_id`, `source_file`, `page_numbers`, `entities`, `evidence_source`, `raw_text`) with zero duplicated alias fields (`text`, `neurotype`, `cognitive_domain`, `structured_metadata`, `prepended_metadata_header`, `attributes` removed).
-   - [`QdrantVectorManager.ensure_payload_indexes`](file:///c:/llm/RAG/app/ingestion/processor.py) registers Qdrant `KEYWORD`, `INTEGER`, and `BOOL` payload indexes on `ensure_collection()` so Qdrant Cloud and server instances execute hard `FieldCondition` filters (supporting both singular `"neurotype"` / `"cognitive_domain"` / `"entity"` query aliases and list `"neurotypes"` / `"cognitive_domains"` / `"entities"` queries) with minimal latency.
-   - Table, image, and formula summaries go through [`enrich_multimodal_element_summary`](file:///c:/llm/RAG/app/ingestion/metadata_optimizer.py) so filtered queries also match multimodal elements.
-
+2. **Layer 2 (Structured Filters) & Layer 3 (Traceability & Evidence) via `langchain_qdrant.QdrantVectorStore`** ([processor.py](file:///c:/llm/RAG/app/ingestion/processor.py)):
+   - `LangChainIngestionWorkflow` wraps `langchain_qdrant.QdrantVectorStore` via `TopLevelQdrantVectorStore` ([processor.py](file:///c:/llm/RAG/app/ingestion/processor.py)), overriding `_build_payloads` and `_document_from_point` so LangChain `Document.metadata` fields sit flat at the Qdrant payload top level (preserving existing collections, payload index paths, and `build_qdrant_filter` keys) rather than nesting under `"metadata"`.
+   - `ProcessedChunk.to_qdrant_payload` ([chunker.py](file:///c:/llm/RAG/app/ingestion/chunking/chunker.py)) stores `content_type`, Layer 1 provenance/lexical fields (`summary`, `prepended_metadata_header`), Layer 2 (`age_band`, `neurotypes`, `cognitive_domains`, `support_focus`, `audience`, `doc_type`, `category`, `is_deprecated`, `structured_metadata_text`), and Layer 3 (`document_id`, `chunk_id`, `source_file`, `page_numbers`, `entities`, `evidence_source`, `section_path`, `prev_chunk_id`, `next_chunk_id`, `parent_chunk_id`, `related_chunk_ids`, `docling_*`, `raw_text`) with zero duplicated alias fields (`text`, `neurotype`, `cognitive_domain`, `structured_metadata`, `attributes` removed).
+   - `ensure_qdrant_payload_indexes` (called by `ensure_qdrant_collection` and `create_qdrant_vector_store`) registers Qdrant `KEYWORD`, `INTEGER`, `BOOL`, and `TEXT` (`_build_text_index_params` with BM25 scoring on `qdrant-client >= 1.16` or `TextIndexType.TEXT` on `qdrant-client 1.15.x`) payload indexes so Qdrant Cloud and server instances execute hard `FieldCondition` filters (supporting singular `"neurotype"` / `"cognitive_domain"` / `"entity"` query aliases) with minimal latency.
+   - Table, image, and formula summaries go through `enrich_multimodal_element_summary` ([metadata_optimizer.py](file:///c:/llm/RAG/app/ingestion/metadata_optimizer.py)) so filtered queries also match multimodal elements.
 3. **Full Three-Layer Persistence & Artifact Hydration in MySQL** ([processor.py](file:///c:/llm/RAG/app/ingestion/processor.py), [init_schema.sql](file:///c:/llm/RAG/scripts/init_schema.sql)):
-   - [`ChunkMetadataRecord`](file:///c:/llm/RAG/app/ingestion/processor.py) (`rag_chunk_metadata`) persists Layer 1 (`summary`, `contextualized_text`, `headings_json`, `domain_terminology_json`), Layer 2 (`age_band`, `neurotypes_json`, `cognitive_domains_json`, `support_focus`, `audience`, `doc_type`, `category`, `is_deprecated`), Layer 3 (`document_id`, `chunk_id`, `source_file`, `page_numbers_json`, `entities_json`, `evidence_source`, `raw_text`), and `qdrant_point_id`.
+   - `ChunkMetadataRecord` (`rag_chunk_metadata`) persists Layer 1 (`summary`, `contextualized_text`, `headings_json`, `domain_terminology_json`, `prepended_metadata_header`), Layer 2 (`age_band`, `neurotypes_json`, `cognitive_domains_json`, `support_focus`, `audience`, `doc_type`, `category`, `is_deprecated`, `structured_metadata_text`), Layer 3 (`document_id`, `chunk_id`, `source_file`, `page_numbers_json`, `entities_json`, `evidence_source`, `section_path`, `prev_chunk_id`, `next_chunk_id`, `parent_chunk_id`, `related_chunk_ids_json`, `docling_refs_json`, `raw_text`), and `qdrant_point_id`.
    - Intact Markdown tables, raw JSON rows, exact LaTeX formulas, and Gemini Vision image descriptions are stored in `rag_extracted_tables`, `rag_extracted_formulas`, and `rag_extracted_images`.
 
 ```mermaid
 flowchart TD
-    subgraph Ingestion ["Ingestion Pipeline (LangChain LCEL)"]
+    subgraph Ingestion ["Ingestion Pipeline (LangChain LCEL: _load_step -> _chunk_step -> _prepare_documents_step -> _store_step)"]
         DOCS["Raw Documents in DATA/\n(.md, .pdf, .docx, .pptx, .xlsx, .png)"] --> LOAD["load.py\nMultimodal Extraction + Gemini Vision"]
         LOAD -->|"Document + Extra Metadata"| CHUNK["chunker.py\nHybridChunker + GeminiTokenEstimator"]
         CHUNK -->|"3-Layer Extraction"| OPT["metadata_optimizer.py\nGemini Flash-Lite / Heuristic Fallback"]
-        OPT -->|"Layer 1: Headings + Terminology + Summary + Context"| DENSE["chunk.embedding_text & Enriched Summaries"]
+        OPT -->|"Layer 1: Headings + Terminology + Summary + Context"| PREP["_prepare_documents_step()\nLangChain Documents + UUID5 Point IDs"]
         OPT -->|"Layer 2 (Filters) + Layer 3 (Evidence)"| STRUCT["to_qdrant_payload() (Zero Duplicates)"]
-        DENSE --> EMBED["embeddings.py\nPrimary: gemini-embedding-2 (768-dim)\nFallout: jina-embeddings-v4"]
+        PREP -->|"add_documents() via GeminiMultimodalEmbeddings"| QVS["TopLevelQdrantVectorStore\n(langchain_qdrant.QdrantVectorStore)"]
     end
 
     subgraph Storage ["Dual-Store Persistence Layer"]
-        EMBED -->|"768-dim Vectors + Layer 2/3 Payloads"| QDRANT[("Qdrant Vector DB\nCollection: dyxi_stag (or --collection)")]
+        QVS -->|"768-dim Vectors + Flat Top-Level Payloads"| QDRANT[("Qdrant Vector DB\nCollection: dyxi_stag (or --collection)")]
         STRUCT -->|"chunk_id <-> qdrant_point_id <-> document_id"| MYSQL[("MySQL / SQLite Fallback\nrag_chunk_metadata (L1+L2+L3) + Artifacts")]
     end
 
-    subgraph QueryTime ["Query-Time Retrieval (Future LLMQuery Compatible)"]
-        ROUTER["Future LLMQuery Router\nSplits Prompt -> filter + semantic_query"] --> QEMBED["embeddings.py\nRETRIEVAL_QUERY Vector"]
-        ROUTER -->|"metadata_filters dict"| QFILT["build_qdrant_filter()\nQdrant FieldCondition / Range / MatchAny"]
-        QEMBED --> QSEARCH["Qdrant Hard-Filtered Cosine Search"]
-        QFILT --> QSEARCH
-        QSEARCH -->|"chunk_id / table_id / formula_id / image_id"| MYSQL
-        MYSQL -->|"Pristine Tables, LaTeX, Vision, Layer 1+3 Chunks"| FUSION["build_augmented_llm_context()"]
+    subgraph QueryTime ["Query-Time Retrieval & Reranking"]
+        ROUTER["Future LLMQuery Router\nSplits Prompt -> filter + semantic_query"] --> QFILT["build_qdrant_filter()\nQdrant FieldCondition / Range / MatchAny"]
+        ROUTER -->|"Dense query"| QVS_SEARCH["TopLevelQdrantVectorStore.similarity_search_with_score()\n(GeminiMultimodalEmbeddings RETRIEVAL_QUERY)"]
+        ROUTER -->|"Lexical metadata query"| BM25["search_structured_metadata_bm25()\nQdrant TextQuery or MatchText Scroll + Okapi BM25"]
+        QFILT --> QVS_SEARCH
+        QFILT --> BM25
+        QVS_SEARCH -->|"chunk_id / table_id / formula_id / image_id"| HYDRATE["_hydrate_qdrant_hits() -> MySQL Lookup"]
+        BM25 --> HYDRATE
+        MYSQL -->|"Pristine Tables, LaTeX, Vision, Layer 1+3 Chunks"| HYDRATE
+        HYDRATE --> FUSION["build_augmented_llm_context()"]
+        FUSION -->|"Optional semantic reranking"| RERANK["CohereReranker / rerank_hits()\n(ranker.py: rerank-v4.0-pro / fast / FlashRank)"]
     end
 ```
 
@@ -69,10 +72,11 @@ flowchart TD
 
 | Layer | Field | Type | Qdrant Payload Index | MySQL Column (`rag_chunk_metadata`) | Examples / Purpose |
 |---|---|---|---|---|---|
-| **Layer 1** | `summary` | `str \| None` | *(Vector embedded)* | `summary` (`TEXT`) | Concise 1-sentence insight |
+| **Layer 1** | `summary` | `str \| None` | `TEXT` (BM25) + *(Vector embedded)* | `summary` (`TEXT`) | Well-detailed 2–4 sentence LLM summary of concepts, mechanisms, strategies, and guardrails |
 | **Layer 1** | `contextualized_text` | `str` | *(Vector embedded)* | `contextualized_text` (`LONGTEXT`) | Hierarchy-enriched text from Docling `HybridChunker` |
 | **Layer 1** | `headings` | `List[str]` | *(Vector embedded)* | `headings_json` (`TEXT`) | Ordered section heading breadcrumbs |
 | **Layer 1** | `domain_terminology` | `List[str]` | *(Vector embedded)* | `domain_terminology_json` (`TEXT`) | Concept terms e.g. `["Executive Function", "Sensory Modulation", "ZPD"]` |
+| **Layer 1** | `prepended_metadata_header` | `str \| None` | `TEXT` *(BM25 when `>= 1.16`)* | `prepended_metadata_header` (`TEXT`) | Exact `[Semantic Context \| ...]` header prepended to `embedding_text` |
 | **Layer 2** | `age_band` | `str \| None` | `KEYWORD` | `age_band` (`VARCHAR(64)`) | Normalized `"2-4"`, `"2-6"`, `"4-8"`, `"6-12"`, `"12-18"` |
 | **Layer 2** | `neurotypes` | `List[str]` | `KEYWORD` (array) | `neurotypes_json` (`TEXT`) | `["Autism", "ADHD", "Dyslexia", "Dyscalculia", "Dysgraphia", "Dyspraxia", "Sensory Processing", "Auditory Processing", "Speech & Language", "Tourette Syndrome", "Twice-Exceptional (2e)", "Neurodivergent"]` |
 | **Layer 2** | `cognitive_domains` | `List[str]` | `KEYWORD` (array) | `cognitive_domains_json` (`TEXT`) | Granular domains: `["Working Memory", "Inhibitory Control", "Cognitive Flexibility", "Tactile Processing", "Auditory Processing", "Proprioceptive Processing", "Emotional Regulation", "Joint Attention", "Fine Motor Control", "Pretend & Process Play"]` |
@@ -81,12 +85,18 @@ flowchart TD
 | **Layer 2** | `doc_type` | `str \| None` | `KEYWORD` | `doc_type` (`VARCHAR(128)`) | `"Research Notes"`, `"Reflection Prompt"`, `"Caregiver Guide"`, `"Clinical Guideline"` |
 | **Layer 2** | `category` | `str` | `KEYWORD` | `category` (`VARCHAR(128)`) | `"Developmental Neuroscience"`, `"Sensory Regulation"`, `"Executive Function"`, `"Pedagogy & Scaffolding"`, `"Clinical Guardrails"`, `"General"` |
 | **Layer 2** | `is_deprecated` | `bool` | `BOOL` | `is_deprecated` (`TINYINT(1)`) | `False` (excludes debunked/superseded guidance when `True`) |
+| **Layer 2** | `structured_metadata_text` | `str` | `TEXT` *(BM25 / `MatchText`)* | `structured_metadata_text` (`TEXT` + `FULLTEXT`) | Canonical deduplicated lexical metadata string for BM25 ranking |
 | **Layer 3** | `document_id` | `str` | `KEYWORD` | `document_id` (`VARCHAR(128)`) | `uuid5(NAMESPACE_URL, resolved_file_path)` |
 | **Layer 3** | `chunk_id` | `str` | `KEYWORD` | `chunk_id` (`VARCHAR(255)`) | `"{file_name}#chunk_{index:05d}"` (or `table_id`/`image_id`/`formula_id`) |
 | **Layer 3** | `source_file` | `str \| None` | `KEYWORD` | `source_file` (`VARCHAR(1024)`) | Source document path/filename |
 | **Layer 3** | `page_numbers` | `List[int]` | `INTEGER` | `page_numbers_json` (`TEXT`) | 1-based page numbers |
 | **Layer 3** | `entities` | `List[str]` | `KEYWORD` | `entities_json` (`TEXT`) | `["Piaget", "Vygotsky", "ZPD", "CDC", "NAEYC", "Santillo et al. 2025"]` |
 | **Layer 3** | `evidence_source` | `str \| None` | `KEYWORD` | `evidence_source` (`VARCHAR(255)`) | Authoritative source e.g. `"NAEYC"`, `"CDC"`, `"AAP"`, `"WHO"`, `"Piaget"`, `"Vygotsky"` |
+| **Layer 3** | `section_path` | `str \| None` | `KEYWORD` | `section_path` (`VARCHAR(1024)`) | Joined Docling heading hierarchy (`"Chapter 1 > Section 1.1"`) |
+| **Layer 3** | `prev_chunk_id` / `next_chunk_id` | `str \| None` | `KEYWORD` | `prev_chunk_id` / `next_chunk_id` | Sequential adjacent chunk breadcrumbs in the same document |
+| **Layer 3** | `parent_chunk_id` | `str \| None` | `KEYWORD` | `parent_chunk_id` (`VARCHAR(255)`) | Parent chunk resolved from Docling `parent.cref -> self_ref` or heading hierarchy |
+| **Layer 3** | `related_chunk_ids` | `List[str]` | `KEYWORD` | `related_chunk_ids_json` (`TEXT`) | Ordered related chunks (parent, neighbors, Docling parent/section siblings) |
+| **Layer 3** | `docling_self_refs` / `docling_parent_refs` / `docling_child_refs` / `docling_labels` | `List[str]` | `KEYWORD` | `docling_refs_json` (`TEXT`) | Docling `DocItem` JSON pointers (`#/texts/4`, `#/groups/0`) & semantic labels |
 | **Layer 3** | `raw_text` | `str` | Payload text | `raw_text` (`LONGTEXT`) | Exact unpolluted text (or table/image/formula raw artifact summary) |
 
 ---
@@ -95,7 +105,7 @@ flowchart TD
 
 1. **Docling `HybridChunker` (`merge_peers=True`)**: Merges short sibling DOM items under the same parent heading up to `max_tokens=1200` using the zero-dependency `GeminiTokenEstimator`.
 2. **Decoupled PDF Page Batching**: Large PDFs are sliced into 30-page `DocumentStream` batches and converted concurrently via `ThreadedPdfPipelineOptions`, skipping OCR automatically when a digital text layer is detected (`is_digital_pdf`).
-3. **Default Contextual Enrichment**: `chunk_document(...)`, `chunk_text(...)`, and `stream_chunks(...)` run [`enrich_chunks_with_contextual_metadata`](file:///c:/llm/RAG/app/ingestion/chunking/chunker.py#L906) by default (`enable_metadata_optimization=True`, `enable_prepending=True`), using fast deterministic heuristics unless `enable_llm_tagging=True` is enabled (which `LangChainIngestionWorkflow` enables via `settings.ENABLE_LLM_CHUNK_TAGGING`).
+3. **Default Contextual Enrichment**: `chunk_document(...)`, `chunk_text(...)`, and `stream_chunks(...)` run `[enrich_chunks_with_contextual_metadata](file:///c:/llm/RAG/app/ingestion/chunking/chunker.py#L906)` by default (`enable_metadata_optimization=True`, `enable_prepending=True`), using fast deterministic heuristics unless `enable_llm_tagging=True` is enabled (which `LangChainIngestionWorkflow` enables via `settings.ENABLE_LLM_CHUNK_TAGGING`).
 
 ---
 
@@ -135,7 +145,7 @@ erDiagram
         varchar document_id FK "References document_id"
         varchar qdrant_point_id "UUID5(NAMESPACE_DNS, chunk_id)"
         int chunk_index
-        text summary "Layer 1: Concise insight"
+        text summary "Layer 1: Detailed 2-4 sentence summary"
         longtext contextualized_text "Layer 1: Hierarchical text"
         text headings_json "Layer 1: Section breadcrumbs"
         text domain_terminology_json "Layer 1: Domain concepts"
@@ -147,10 +157,18 @@ erDiagram
         varchar doc_type "Layer 2"
         varchar category "Layer 2"
         tinyint is_deprecated "Layer 2"
+        text structured_metadata_text "Layer 2: BM25 lexical text"
+        text prepended_metadata_header "Layer 1: Semantic header"
         varchar source_file "Layer 3"
         text page_numbers_json "Layer 3"
         text entities_json "Layer 3"
         varchar evidence_source "Layer 3"
+        varchar section_path "Layer 3: Joined heading path"
+        varchar prev_chunk_id "Layer 3: Sequential prev"
+        varchar next_chunk_id "Layer 3: Sequential next"
+        varchar parent_chunk_id "Layer 3: Parent chunk link"
+        text related_chunk_ids_json "Layer 3: Sibling & neighbor breadcrumbs"
+        text docling_refs_json "Layer 3: Docling self/parent/child refs"
         longtext raw_text "Layer 3: Unpolluted chunk text"
         datetime created_at
     }
@@ -195,7 +213,11 @@ erDiagram
     QDRANT_VECTOR_POINTS {
         uuid id PK "UUID5(NAMESPACE_DNS, entry_id)"
         vector vector "768-dim Cosine Layer 1 dense vector"
+        text page_content "Embedded Layer 1 text (LangChain Document)"
         varchar content_type "text | table_summary | image_summary | formula_summary"
+        text summary "Layer 1 (TEXT indexed)"
+        text prepended_metadata_header "Layer 1 (TEXT indexed)"
+        text structured_metadata_text "Layer 2 (TEXT indexed)"
         varchar age_band "Layer 2"
         keyword_array neurotypes "Layer 2"
         keyword_array cognitive_domains "Layer 2"
@@ -213,6 +235,14 @@ erDiagram
         integer_array page_numbers "Layer 3"
         keyword_array entities "Layer 3"
         varchar evidence_source "Layer 3"
+        varchar section_path "Layer 3"
+        varchar prev_chunk_id "Layer 3"
+        varchar next_chunk_id "Layer 3"
+        varchar parent_chunk_id "Layer 3"
+        keyword_array related_chunk_ids "Layer 3"
+        keyword_array docling_self_refs "Layer 3"
+        keyword_array docling_parent_refs "Layer 3"
+        keyword_array docling_labels "Layer 3"
         text raw_text "Layer 3"
     }
 ```
@@ -231,8 +261,9 @@ erDiagram
 ### 2.3 Automatic In-Place Schema Migration
 
 `MySQLMetadataManager._sync_schema_columns()` runs automatically after `Base.metadata.create_all()` during initialization:
-- Drops legacy or collapsed duplicate columns/indexes on `rag_chunk_metadata` (`branch`, `year`, `quarter`, `department`, `neurotype`, `cognitive_domain`, `prepended_metadata_header`, `attributes_json`) if present.
-- Adds any missing 3-layer columns (`domain_terminology_json`, `evidence_source`, etc.) on existing tables, preventing `(1054, Unknown column ...)` errors when upgrading older databases.
+
+- Drops legacy or collapsed duplicate columns/indexes on `rag_chunk_metadata` (`branch`, `year`, `quarter`, `department`, `neurotype`, `cognitive_domain`, `attributes_json`) if present.
+- Adds any missing 3-layer columns (`domain_terminology_json`, `prepended_metadata_header`, `structured_metadata_text`, `evidence_source`, `section_path`, `prev_chunk_id`, `next_chunk_id`, `parent_chunk_id`, `related_chunk_ids_json`, `docling_refs_json`) on existing tables, preventing `(1054, Unknown column ...)` errors when upgrading older databases.
 - Ensures missing indexes on the target database are created.
 
 ---
@@ -279,6 +310,7 @@ erDiagram
 ### 3.2 Database Initialization & Migration Scripts (`scripts/`)
 
 #### Windows PowerShell (`setup_database.ps1`)
+
 ```powershell
 # Initialize default database (rag_metadata) and all 5 tables from .env
 .\scripts\setup_database.ps1
@@ -291,6 +323,7 @@ erDiagram
 ```
 
 #### Linux / macOS / WSL / Git Bash (`setup_database.sh`)
+
 ```bash
 # Initialize default database from .env (supports TABLE_NAME_CHUNKS & all 5 tables)
 ./scripts/setup_database.sh
@@ -300,6 +333,7 @@ erDiagram
 ```
 
 #### Cross-Platform Python Helper (`scripts/init_db.py`)
+
 ```powershell
 # Initialize or verify a specific database directly via PyMySQL
 python scripts\init_db.py -H localhost -P 3306 -u root -p "your_pass" -d rag_neuro_eval
@@ -387,19 +421,20 @@ python -m pytest -v
 ```python
 from app.ingestion.processor import (
     MySQLMetadataManager,
-    QdrantVectorManager,
+    create_qdrant_vector_store,
     ingest_directory,
     wipe_all_storage,
+    wipe_qdrant_collection,
 )
 
-# Target a specific database and Qdrant collection
+# Target a specific database and LangChain QdrantVectorStore collection
 db_mgr = MySQLMetadataManager(database_name="rag_neuro_eval")
-qd_mgr = QdrantVectorManager(default_collection="neuro_eval_col")
+vs = create_qdrant_vector_store(collection_name="neuro_eval_col")
 
 # Optional standalone wipes:
-# qd_mgr.wipe_collection(collection_name="neuro_eval_col")
+# wipe_qdrant_collection(vector_store=vs, collection_name="neuro_eval_col")
 # db_mgr.wipe_all_data()
-# wipe_all_storage(collection_name="neuro_eval_col", mysql_manager=db_mgr, qdrant_manager=qd_mgr)
+# wipe_all_storage(collection_name="neuro_eval_col", mysql_manager=db_mgr, vector_store=vs)
 
 summary = ingest_directory(
     directory_path="DATA",
@@ -408,14 +443,18 @@ summary = ingest_directory(
     wipe=True,
     collection_name="neuro_eval_col",
     mysql_manager=db_mgr,
-    qdrant_manager=qd_mgr,
+    vector_store=vs,
 )
 ```
 
-### 4.2 Future `LLMQuery` Router Integration
+### 4.2 Future `LLMQuery` Router Integration & Reranking
 
 ```python
-from app.ingestion.processor import build_augmented_llm_context, retrieve_similar_chunks
+from app.ingestion.processor import (
+    build_augmented_llm_context,
+    search_structured_metadata_bm25,
+)
+from app.services.retreival.ranker import rerank_hits
 
 # Suppose your LLMQuery router splits:
 #   "What sensory-friendly process art activities help a 4-year-old autistic child?"
@@ -430,11 +469,22 @@ extracted_filters = {
 
 context_bundle = build_augmented_llm_context(
     query=semantic_query,
-    top_k=5,
+    top_k=10,
     collection_name="dyxi_stag",
     exclude_deprecated=True,
     metadata_filters=extracted_filters,
 )
+
+# Optional lexical BM25 search over structured_metadata_text
+bm25_hits = search_structured_metadata_bm25(
+    query="Autism Tactile Processing NAEYC 2-6",
+    top_k=5,
+    collection_name="dyxi_stag",
+    exclude_deprecated=True,
+)
+
+# Optional Cohere v2 reranking (with fast/FlashRank/passthrough fallback)
+reranked_hits = rerank_hits(query=semantic_query, hits=context_bundle["hits"], top_n=5)
 print(context_bundle["llm_context_string"])
 ```
 
@@ -460,9 +510,13 @@ print(context_bundle["llm_context_string"])
 | | `FALLBACK_EMBEDDING_MODEL` | `jina-embeddings-v4` | Fallback embedder (768-dim MRL) |
 | | `ENABLE_METADATA_PREPENDING` | `true` | Prepend `[Context | ...]` header before embedding |
 | | `ENABLE_LLM_CHUNK_TAGGING` | `true` | Fast LLM structured extraction (with heuristic fallback) |
-| | `METADATA_EXTRACTION_MODEL` | `gemini-3.5-flash-lite` | Primary extraction model |
-| | `METADATA_EXTRACTION_FALLBACK_MODEL` | `gemini-3.1-flash-lite` | Fallback extraction model |
+| | `METADATA_EXTRACTION_MODEL` | `gemini-3.1-flash-lite` | Primary extraction & detailed summary model |
+| | `METADATA_EXTRACTION_FALLBACK_MODEL` | `gemini-2.5-flash-lite` | Lower-tier fallback extraction & summary model |
 | | `METADATA_EXTRACTION_CONCURRENCY` | `8` | Thread pool workers for chunk tagging |
+| **Cohere Reranker** | `COHERE_API_KEY` | *(env)* | API key for `CohereReranker` (`app/services/retreival/ranker.py`) |
+| | `COHERE_RERANK_MODEL` | `rerank-v4.0-pro` | Primary Cohere Rerank v2 model |
+| | `COHERE_RERANK_FALLBACK_MODEL` | `rerank-v4.0-fast` | Fast fallback Cohere model (plus optional FlashRank local fallback) |
+| | `COHERE_RERANK_TOP_N` | `5` | Default top-N documents kept after reranking |
 
 ---
 
@@ -470,5 +524,7 @@ print(context_bundle["llm_context_string"])
 
 1. **MySQL Outage Fallback**: Automatically falls back to local SQLite (`SQLITE_FALLBACK_URL`) when MySQL is unreachable.
 2. **Automatic Schema Evolution**: `_sync_schema_columns()` upgrades pre-existing `rag_chunk_metadata` tables in-place before ingestion.
-3. **Qdrant Network Fallback**: Automatically falls back to `./qdrant_storage` if the remote Qdrant cluster cannot be reached.
-4. **LLM & Embedding Failover**: Automatic retry + backoff to `jina-embeddings-v4` for embeddings, `gemini-3.1-flash-lite` for tagging/vision, and zero-latency heuristic extraction (`_fallback_heuristic_tags`) when offline.
+3. **Qdrant Network & Client Compatibility Fallback**: Automatically falls back to `QDRANT_LOCAL_PATH` (`./qdrant_storage`) if the remote Qdrant cluster cannot be reached, and `search_structured_metadata_bm25` automatically falls back from Qdrant `TextQuery` (`qdrant-client >= 1.16`) to `MatchText` scroll + Okapi BM25 ranking under `qdrant-client 1.15.x` (required by `langchain-qdrant`).
+4. **LLM, Embedding & Rerank Failover**: Automatic retry + backoff to `jina-embeddings-v4` for embeddings, `rerank-v4.0-fast` / FlashRank / passthrough for reranking, `gemini-2.5-flash-lite` fallback for `gemini-3.1-flash-lite` tagging/vision, and zero-latency heuristic extraction (`_fallback_heuristic_tags`) when offline. `LangChainIngestionWorkflow` preserves caller-supplied `vector_store.embeddings` when provided.
+
+&nbsp;

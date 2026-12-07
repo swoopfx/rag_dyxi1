@@ -130,11 +130,17 @@ CREATE TABLE IF NOT EXISTS `rag_chunk_metadata` (
     `doc_type` VARCHAR(128) NULL,
     `category` VARCHAR(128) NULL,
     `is_deprecated` TINYINT(1) NOT NULL DEFAULT 0,
-    -- Layer 3: Traceability and evidence
+    -- Layer 3: Traceability, evidence & Docling chunk relationship breadcrumbs
     `source_file` VARCHAR(1024) NULL,
     `page_numbers_json` TEXT NULL,
     `entities_json` TEXT NULL,
     `evidence_source` VARCHAR(255) NULL,
+    `section_path` VARCHAR(1024) NULL,
+    `prev_chunk_id` VARCHAR(255) NULL,
+    `next_chunk_id` VARCHAR(255) NULL,
+    `parent_chunk_id` VARCHAR(255) NULL,
+    `related_chunk_ids_json` TEXT NULL,
+    `docling_refs_json` TEXT NULL,
     `raw_text` LONGTEXT NOT NULL,
     `created_at` DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     UNIQUE KEY `uk_chunk_id` (`chunk_id`),
@@ -146,5 +152,8 @@ CREATE TABLE IF NOT EXISTS `rag_chunk_metadata` (
     INDEX `idx_chunk_doc_type` (`doc_type`),
     INDEX `idx_chunk_category` (`category`),
     INDEX `idx_chunk_evidence_source` (`evidence_source`),
+    INDEX `idx_chunk_prev_id` (`prev_chunk_id`),
+    INDEX `idx_chunk_next_id` (`next_chunk_id`),
+    INDEX `idx_chunk_parent_id` (`parent_chunk_id`),
     INDEX `idx_chunk_deprecated` (`is_deprecated`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

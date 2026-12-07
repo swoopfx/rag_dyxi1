@@ -1,4 +1,4 @@
-"""Retrieval services package: multimodal embeddings, rate limiting, and vector search integrations."""
+"""Retrieval services package: multimodal embeddings, Cohere reranking, rate limiting, and vector search integrations."""
 
 from app.services.retreival.embeddings import (
     DEFAULT_FALLBACK_MODEL,
@@ -21,11 +21,26 @@ from app.services.retreival.embeddings import (
     normalize_vector,
     retrieve_query_vector,
 )
+from app.services.retreival.ranker import (
+    DEFAULT_HIT_TEXT_FIELDS,
+    DEFAULT_MAX_TOKENS_PER_DOC,
+    DEFAULT_RERANK_MODEL,
+    DEFAULT_TOP_N,
+    CohereReranker,
+    arerank_retrieval_hits,
+    get_reranker,
+    rerank_retrieval_hits,
+)
 
 __all__ = [
     "DEFAULT_PRIMARY_MODEL",
     "DEFAULT_FALLBACK_MODEL",
+    "DEFAULT_RERANK_MODEL",
+    "DEFAULT_TOP_N",
+    "DEFAULT_MAX_TOKENS_PER_DOC",
+    "DEFAULT_HIT_TEXT_FIELDS",
     "GeminiMultimodalEmbeddings",
+    "CohereReranker",
     "retrieve_query_vector",
     "embed_texts",
     "embed_text",
@@ -40,6 +55,9 @@ __all__ = [
     "get_genai_client",
     "get_jina_client",
     "get_rate_limiter",
+    "get_reranker",
+    "rerank_retrieval_hits",
+    "arerank_retrieval_hits",
     "TokenBucketRateLimiter",
     "normalize_vector",
 ]

@@ -109,7 +109,11 @@ class _LLMChunkMetadataExtraction(BaseModel):
     )
     summary: Optional[str] = Field(
         default=None,
-        description="A concise 1-sentence summary capturing the main educational or neuroscience insight",
+        description=(
+            "A well-detailed, comprehensive 2-4 sentence LLM summary explaining all key "
+            "developmental neuroscience concepts, pedagogical mechanisms, practical strategies, "
+            "clinical/non-diagnostic guardrails, target age/neurotype context, and empirical findings in the chunk"
+        ),
     )
 
     # Layer 2 structured filter fields
@@ -708,12 +712,8 @@ def _fallback_heuristic_tags(
         if re.search(pat, combined_ctx) and term not in domain_terminology:
             domain_terminology.append(term)
 
-    # Layer 1 — concise summary
-    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", chunk_text or "") if s.strip()]
-    summary = None
-    if sentences:
-        first_sent = sentences[0]
-        summary = first_sent[:137] + "..." if len(first_sent) > 140 else first_sent
+    # Layer 1 — detailed multi-sentence fallback summary
+    summary = _build_detailed_fallback_summary(chunk_text, headings=headings)
 
     # Layer 3 — entities
     candidate_entities = re.findall(r"\b[A-Z][a-zA-Z0-9_\-\.]{2,}\b", chunk_text or "")
@@ -754,9 +754,38 @@ def _fallback_heuristic_tags(
     ).normalize()
 
 
-# ==============================================================================
-# LIGHTWEIGHT LLM EXTRACTOR (GEMINI 3.5 FLASH LITE / FLASH LATEST)
-# ==============================================================================
+def _build_detailed_fallback_summary(
+    chunk_text: str,
+    headings: Optional[Sequence[str]] = None,
+    max_sentences: int = 4,
+    max_chars: int = 650,
+) -> Optional[str]:
+    """Assemble a detailed multi-sentence fallback summary from chunk prose without truncating after sentence 1."""
+    clean_text = re.sub(r"\s+", " ", (chunk_text or "")).strip()
+    if not clean_text:
+        return None
+
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", clean_text) if s.strip()]
+    selected: List[str] = []
+    total_len = 0
+    for sent in sentences[:max_sentences]:
+        projected = total_len + len(sent) + (1 if selected else 0)
+        if projected > max_chars and selected:
+            break
+        selected.append(sent)
+        total_len = projected
+
+    summary_body = " ".join(selected) if selected else clean_text[:max_chars]
+    if len(summary_body) > max_chars:
+        summary_body = summary_body[: max_chars - 3].rstrip() + "..."
+
+    if headings:
+        clean_headings = [str(h).strip() for h in headings if h and str(h).strip()]
+        if clean_headings:
+            topic_prefix = f"[{' > '.join(clean_headings)}] "
+            if topic_prefix.lower() not in summary_body.lower() and len(topic_prefix) + len(summary_body) <= max_chars + 80:
+                summary_body = f"{topic_prefix}{summary_body}"
+    return summary_body
 
 
 def extract_chunk_tags_with_llm(
@@ -773,8 +802,8 @@ def extract_chunk_tags_with_llm(
         logger.debug("Gemini client or API key not available for metadata tagging. Using heuristic fallback.")
         return _fallback_heuristic_tags(chunk_text, document_title, headings)
 
-    target_model = model or getattr(settings, "METADATA_EXTRACTION_MODEL", "gemini-3.5-flash-lite")
-    fallback = fallback_model or getattr(settings, "METADATA_EXTRACTION_FALLBACK_MODEL", "gemini-3.1-flash-lite")
+    target_model = model or getattr(settings, "METADATA_EXTRACTION_MODEL", "gemini-3.1-flash-lite")
+    fallback = fallback_model or getattr(settings, "METADATA_EXTRACTION_FALLBACK_MODEL", "gemini-2.5-flash-lite")
 
     ctx_info = ""
     if document_title:
@@ -787,7 +816,7 @@ def extract_chunk_tags_with_llm(
         "Extract clean, non-duplicative metadata separated into three layers:\n"
         "[Layer 1 — Semantic Embedding Signals]\n"
         "1. domain_terminology: Up to 8 relevant educational/neuroscience domain terms (e.g. ['zone of proximal development', 'working memory', 'process art']).\n"
-        "2. summary: One concise sentence summarizing the primary educational or neuroscience insight.\n"
+        "2. summary: A well-detailed, comprehensive 2-4 sentence summary capturing ALL key developmental neuroscience concepts, mechanisms, practical pedagogical/support strategies, safety/non-diagnostic guardrails, target age/neurotype context, and empirical citations present in the chunk text.\n"
         "[Layer 2 — Structured Filter Metadata]\n"
         "3. age_band: Normalized age range if mentioned (e.g. '2-4', '2-6', '4-8', '6-12'), else null.\n"
         "4. neurotypes: List of ALL specific neurodevelopmental profiles addressed (e.g. ['Autism', 'ADHD', 'Dyslexia', 'Sensory Processing']).\n"
@@ -820,7 +849,10 @@ def extract_chunk_tags_with_llm(
                     )
                     if interaction and interaction.output_text:
                         parsed = _LLMChunkMetadataExtraction.model_validate_json(interaction.output_text)
-                        return _from_llm_extraction(parsed)
+                        tags = _from_llm_extraction(parsed)
+                        if not tags.summary:
+                            tags.summary = _build_detailed_fallback_summary(chunk_text, headings=headings)
+                        return tags
 
                 if hasattr(client, "models") and hasattr(client.models, "generate_content"):
                     config = types.GenerateContentConfig(
@@ -835,7 +867,10 @@ def extract_chunk_tags_with_llm(
                     )
                     if res and res.text:
                         parsed = _LLMChunkMetadataExtraction.model_validate_json(res.text)
-                        return _from_llm_extraction(parsed)
+                        tags = _from_llm_extraction(parsed)
+                        if not tags.summary:
+                            tags.summary = _build_detailed_fallback_summary(chunk_text, headings=headings)
+                        return tags
 
             except Exception as e:
                 logger.warning(

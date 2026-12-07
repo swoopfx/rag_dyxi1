@@ -17,9 +17,9 @@ This document defines the three-layer ingestion data model for the **Neurodiverg
 
 | Layer | Purpose | Fields | Embedded in Vector | Qdrant Payload | MySQL (`rag_chunk_metadata`) |
 |---|---|---|---|---|---|
-| **Layer 1 — Semantic embedding** | Vector similarity & conceptual recall | `summary`, `contextualized_text`, `headings`, `domain_terminology` | Yes (`format_prepended_chunk_text`) | No (omitted to avoid duplication) | Yes (`summary`, `contextualized_text`, `headings_json`, `domain_terminology_json`) |
-| **Layer 2 — Structured metadata** | Hard filtering (Qdrant `FieldCondition` & SQL `WHERE`) | `age_band`, `neurotypes`, `cognitive_domains`, `support_focus`, `audience`, `doc_type`, `category`, `is_deprecated` | No | Yes (top-level indexed fields) | Yes (`age_band`, `neurotypes_json`, `cognitive_domains_json`, `support_focus`, `audience`, `doc_type`, `category`, `is_deprecated`) |
-| **Layer 3 — Traceability and evidence** | Citation, verification & artifact lookup | `document_id`, `chunk_id` *(or `table_id` / `image_id` / `formula_id`)*, `source_file`, `page_numbers`, `entities`, `evidence_source`, `raw_text` | No | Yes (`entities`, `evidence_source`, `source_file`, `page_numbers` indexed; `raw_text` unindexed payload) | Yes (`document_id`, `chunk_id`, `qdrant_point_id`, `source_file`, `page_numbers_json`, `entities_json`, `evidence_source`, `raw_text`) |
+| **Layer 1 — Semantic embedding** | Vector similarity & conceptual recall | `summary`, `contextualized_text`, `headings`, `domain_terminology`, `prepended_metadata_header` | Yes (`format_prepended_chunk_text`) | `summary` and `prepended_metadata_header` (both BM25 `TEXT` indexed; `headings`/`domain_terminology`/`contextualized_text` omitted from payload) | Yes (`summary`, `contextualized_text`, `headings_json`, `domain_terminology_json`, `prepended_metadata_header`) |
+| **Layer 2 — Structured metadata** | Hard filtering & BM25 lexical search | `age_band`, `neurotypes`, `cognitive_domains`, `support_focus`, `audience`, `doc_type`, `category`, `is_deprecated`, `structured_metadata_text` | No | Yes (top-level `KEYWORD`/`BOOL` indexes + `structured_metadata_text` BM25 `TEXT` index) | Yes (`age_band`, `neurotypes_json`, `cognitive_domains_json`, `support_focus`, `audience`, `doc_type`, `category`, `is_deprecated`, `structured_metadata_text` with `FULLTEXT`) |
+| **Layer 3 — Traceability and evidence** | Citation, verification, artifact lookup & Docling chunk relationships | `document_id`, `chunk_id` *(or `table_id` / `image_id` / `formula_id`)*, `source_file`, `page_numbers`, `entities`, `evidence_source`, `section_path`, `prev_chunk_id`, `next_chunk_id`, `parent_chunk_id`, `related_chunk_ids`, `docling_self_refs`, `docling_parent_refs`, `docling_child_refs`, `docling_labels`, `raw_text` | No | Yes (`entities`, `evidence_source`, `source_file`, `page_numbers`, `section_path`, `prev_chunk_id`, `next_chunk_id`, `parent_chunk_id`, `related_chunk_ids`, `docling_self_refs`, `docling_parent_refs`, `docling_labels` indexed; `raw_text` unindexed payload) | Yes (`document_id`, `chunk_id`, `qdrant_point_id`, `source_file`, `page_numbers_json`, `entities_json`, `evidence_source`, `section_path`, `prev_chunk_id`, `next_chunk_id`, `parent_chunk_id`, `related_chunk_ids_json`, `docling_refs_json`, `raw_text`) |
 
 > **Point Metadata Discriminator**: Qdrant payloads also include `content_type` (`"text"`, `"table_summary"`, `"image_summary"`, or `"formula_summary"`) so mixed text and multimodal hits within a unified collection dispatch cleanly.
 
@@ -39,16 +39,17 @@ Layer 1 fields are formatted into `chunk.embedding_text` via `format_prepended_c
 
 | Field | Python Type | MySQL Column | Description & Semantics |
 |---|---|---|---|
-| `summary` | `Optional[str]` | `summary` (`TEXT`) | Concise 1–2 sentence factual summary capturing the educational or neuroscience claim in the chunk without subjective framing. |
+| `summary` | `Optional[str]` | `summary` (`TEXT`) | Well-detailed 2–4 sentence LLM summary (with multi-sentence heuristic fallback) covering core developmental neuroscience/pedagogical concepts, mechanisms, strategies, target age/neurotype context, safety guardrails, and citations. Stored in MySQL, embedded in Layer 1, and stored on Qdrant payloads (`TEXT` BM25 indexed). |
 | `contextualized_text` | `str` | `contextualized_text` (`LONGTEXT`) | Hierarchical chunk text enriched by Docling `HybridChunker` (`chunker.contextualize()`), preserving document/section hierarchy around `raw_text`. |
 | `headings` | `List[str]` | `headings_json` (`TEXT` JSON array) | Ordered section heading breadcrumbs from the source document (e.g., `["Section 2: Play Pedagogy", "Process Art"]`). |
 | `domain_terminology` | `List[str]` | `domain_terminology_json` (`TEXT` JSON array) | High-signal educational & developmental neuroscience terminology extracted for conceptual recall (e.g., `["Executive Function", "Working Memory", "Sensory Modulation", "Zone of Proximal Development"]`). |
+| `prepended_metadata_header` | `Optional[str]` | `prepended_metadata_header` (`TEXT`) | Exact `[Semantic Context \| Headings \| Domain Terminology \| Summary]` header prepended to `embedding_text`, persisted in MySQL, and BM25 `TEXT`-indexed on Qdrant payloads (chunks & multimodal elements) for provenance and lexical inspection. |
 
 ---
 
-### Layer 2 — Structured Metadata (Hard Filtering)
+### Layer 2 — Structured Metadata (Hard Filtering & BM25 Indexing)
 
-Layer 2 fields are normalized by `ChunkMetadataTags.normalize()`, stored flat at top level in Qdrant payloads (returned by `ChunkMetadata.to_layer2_dict()`), and indexed for exact / array match queries.
+Layer 2 fields are normalized by `ChunkMetadataTags.normalize()`, stored flat at top level in Qdrant payloads (returned by `ChunkMetadata.to_layer2_dict()`), and indexed for exact / array match queries AND native Qdrant BM25 full-text ranking.
 
 | Field | Python Type | Qdrant Index | MySQL Column | Allowed / Example Values |
 |---|---|---|---|---|
@@ -60,6 +61,7 @@ Layer 2 fields are normalized by `ChunkMetadataTags.normalize()`, stored flat at
 | `doc_type` | `Optional[str]` | `KEYWORD` | `doc_type` (`VARCHAR(128)`) | Source genre, e.g. `"Research Notes"`, `"Reflection Prompt"`, `"Caregiver Guide"`, `"Peer-Reviewed Paper"`, `"Curriculum Guide"`, `"Clinical Framework"`. |
 | `category` | `str` | `KEYWORD` | `category` (`VARCHAR(128)`) | Broad curriculum/science pillar (defaults to `"General"`), e.g. `"Pedagogy & Scaffolding"`, `"Clinical Guardrails"`, `"Sensory Integration"`, `"Cognitive Development"`, `"Developmental Milestones"`. |
 | `is_deprecated` | `bool` | `BOOL` | `is_deprecated` (`TINYINT(1)`) | `True` when content summarizes outdated, superseded, or debunked practices (e.g., `"Refrigerator Mother Theory"`), enabling `exclude_deprecated=True` filtering. |
+| `structured_metadata_text` | `str` | `TEXT` (`scoring=bm25`) | `structured_metadata_text` (`TEXT` + `FULLTEXT`) | Canonical, deduplicated BM25 lexical string built by `build_structured_metadata_text()` from `neurotypes`, `cognitive_domains`, `age_band`, `support_focus`, `audience`, `doc_type`, `category`, `entities`, `evidence_source`, `domain_terminology`, and `headings` (without noisy label boilerplate). |
 
 > **Filter Alias Support at Query Time**: `build_qdrant_filter()` and `MySQLMetadataManager.query_chunks_by_metadata()` accept singular convenience keys (`neurotype`, `cognitive_domain`, `entity`) and automatically translate them to the canonical plural Layer 2/3 keys (`neurotypes`, `cognitive_domains`, `entities`) so downstream `LLMQuery` routers remain flexible without duplicating storage fields.
 
@@ -77,6 +79,13 @@ Layer 3 provides immutable provenance, external authority attribution, and exact
 | `page_numbers` | `List[int]` | `INTEGER` | `page_numbers_json` (`TEXT`) | Sorted list of 1-based page numbers covered by the chunk (`[]` for unpaged Markdown/plain text). |
 | `entities` | `List[str]` | `KEYWORD` | `entities_json` (`TEXT`) | Named researchers, theorists, frameworks, brain regions, or clinical organizations mentioned (e.g. `["Piaget", "Vygotsky", "NAEYC", "CDC", "Santillo et al. 2025", "Prefrontal Cortex"]`). |
 | `evidence_source` | `Optional[str]` | `KEYWORD` | `evidence_source` (`VARCHAR(255)`) | Authoritative empirical body, citation, or safety standard grounding the passage (e.g. `"NAEYC"`, `"CDC"`, `"AAP"`, `"WHO"`, `"Piaget"`, `"Vygotsky"`, `"Santillo et al. 2025"`). |
+| `section_path` | `Optional[str]` | `KEYWORD` | `section_path` (`VARCHAR(1024)`) | Joined Docling heading breadcrumb path (e.g. `"Chapter 1: Executive Function > 1.1 Transition Strategies"`). |
+| `prev_chunk_id` / `next_chunk_id` | `Optional[str]` | `KEYWORD` | `prev_chunk_id`, `next_chunk_id` (`VARCHAR(255)`) | Sequential preceding and following `chunk_id` links within the same document. |
+| `parent_chunk_id` | `Optional[str]` | `KEYWORD` | `parent_chunk_id` (`VARCHAR(255)`) | Parent `chunk_id` resolved via Docling `parent.cref -> self_ref` graph pointers or heading hierarchy prefix. |
+| `related_chunk_ids` | `List[str]` | `KEYWORD` | `related_chunk_ids_json` (`TEXT`) | Ordered related `chunk_id` breadcrumbs (parent, adjacent neighbors, shared Docling parent containers, section siblings; also links multimodal artifacts to page chunks). |
+| `docling_self_refs` | `List[str]` | `KEYWORD` | `docling_refs_json` (`TEXT`) | Docling `DocItem` JSON pointers contained in the chunk (e.g. `["#/texts/1", "#/texts/2"]`). |
+| `docling_parent_refs` / `docling_child_refs` | `List[str]` | `KEYWORD` | `docling_refs_json` (`TEXT`) | Docling `DocItem` `parent.cref` and `children[].cref` graph pointers (e.g. `["#/groups/0"]`, `["#/texts/0"]`). |
+| `docling_labels` | `List[str]` | `KEYWORD` | `docling_refs_json` (`TEXT`) | Semantic Docling element labels (`["paragraph"]`, `["list_item"]`, `["table"]`, `["picture"]`, `["formula"]`). |
 | `raw_text` | `str` | *Unindexed payload* | `raw_text` (`LONGTEXT`) | Exact unpolluted extracted text (or table markdown / image description / formula LaTeX for multimodal elements) used for verbatim verification. |
 
 ---
@@ -90,12 +99,31 @@ To keep payloads compact and eliminate synchronization bugs, the following legac
 | `text` | Collapsed into Layer 3 `raw_text` (no longer duplicated on Qdrant payload). |
 | `neurotype` (column & payload key) | Collapsed into Layer 2 `neurotypes` (Qdrant list) and `neurotypes_json` (MySQL). Singular inputs normalize into `neurotypes[0]`. |
 | `cognitive_domain` (column & payload key) | Collapsed into Layer 2 `cognitive_domains` (Qdrant list) and `cognitive_domains_json` (MySQL). Singular inputs normalize into `cognitive_domains[0]`. |
-| `structured_metadata` | Removed from Qdrant payload & LangChain document metadata; Layer 2 fields sit cleanly at top level. |
-| `prepended_metadata_header` | Removed from `ChunkMetadata`, Qdrant payload, and MySQL; Layer 1 text is dynamically constructed from `headings`, `domain_terminology`, `summary`, and `contextualized_text`. |
+| `structured_metadata` | Removed from Qdrant payload & LangChain document metadata; Layer 2 fields sit cleanly at top level alongside BM25-indexed `structured_metadata_text`. |
+| `prepended_metadata_header` | Restored across `ChunkMetadata`, Qdrant payloads (chunks & multimodal elements with BM25 `TEXT` index), and MySQL `rag_chunk_metadata` holding the exact Layer 1 `[Semantic Context | Headings | Domain Terminology | Summary]` header. |
 | `attributes` / `attributes_json` | Replaced by typed Layer 1 `domain_terminology` and Layer 3 `evidence_source`. |
 | `qdrant_point_id` / `mysql_table` / `mysql_chunk_ref` *(in Qdrant payload)* | Removed from Qdrant payload because `point.id` already stores `uuid5(NAMESPACE_DNS, entry_id)` and `chunk_id` directly resolves to `rag_chunk_metadata`. `qdrant_point_id` remains indexed in MySQL `rag_chunk_metadata` for SQL-to-Qdrant joins. |
 
-> **In-Place MySQL Schema Evolution**: `MySQLMetadataManager._sync_schema_columns()` automatically drops deprecated indexes/columns (`neurotype`, `cognitive_domain`, `prepended_metadata_header`, `attributes_json`, and earlier corporate columns) and adds `domain_terminology_json` and `evidence_source` on startup.
+> **In-Place MySQL Schema Evolution**: `MySQLMetadataManager._sync_schema_columns()` automatically drops deprecated indexes/columns (`neurotype`, `cognitive_domain`, `attributes_json`, and earlier corporate columns) and adds `domain_terminology_json`, `prepended_metadata_header`, `structured_metadata_text`, and `evidence_source` on startup.
+
+---
+
+## BM25 Structured Metadata Search Support
+
+Because `ensure_qdrant_payload_indexes()` (called automatically by `ensure_qdrant_collection()` / `create_qdrant_vector_store()`) indexes `structured_metadata_text` and `prepended_metadata_header` as Qdrant full-text `TEXT` fields (using `TextScoringParams(type=TextScoringType.BM25)` when `qdrant-client >= 1.16` or `TextIndexType.TEXT` on `qdrant-client 1.15.x`) — while leaving the collection's 768-dim dense vector configuration untouched — you can query structured metadata using BM25 ranking right away via `search_structured_metadata_bm25()` (which uses native `TextQuery` on `>= 1.16` and `MatchText` scroll + Okapi BM25 ranking on `1.15.x`):
+
+```python
+from app.ingestion.processor import search_structured_metadata_bm25
+
+hits = search_structured_metadata_bm25(
+    query="Autism Tactile Processing NAEYC 2-6",
+    top_k=5,
+    exclude_deprecated=True,
+    metadata_filters={"audience": "Caregiver"},
+)
+for hit in hits:
+    print(hit["score"], hit["prepended_metadata_header"], hit["structured_metadata_text"])
+```
 
 ---
 
@@ -116,7 +144,7 @@ document_id = "doc-uuid-example"
 layered = chunk.to_layered_dict(document_id=document_id)
 print(layered["layer_1_semantic"])      # summary, contextualized_text, headings, domain_terminology
 print(layered["layer_2_structured"])    # age_band, neurotypes, cognitive_domains, support_focus, audience, doc_type, category, is_deprecated
-print(layered["layer_3_traceability"])  # document_id, chunk_id, source_file, page_numbers, entities, evidence_source, raw_text
+print(layered["layer_3_traceability"])  # document_id, chunk_id, source_file, page_numbers, entities, evidence_source, section_path, prev/next/parent/related chunk IDs, docling refs, raw_text
 
 # 2. Text actually passed to the embedding model (Layer 1 only)
 print(chunk.embedding_text)

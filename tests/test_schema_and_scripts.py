@@ -58,6 +58,12 @@ def test_init_schema_sql():
     assert "`page_numbers_json` TEXT NULL" in content
     assert "`entities_json` TEXT NULL" in content
     assert "`evidence_source` VARCHAR(255) NULL" in content
+    assert "`section_path` VARCHAR(1024) NULL" in content
+    assert "`prev_chunk_id` VARCHAR(255) NULL" in content
+    assert "`next_chunk_id` VARCHAR(255) NULL" in content
+    assert "`parent_chunk_id` VARCHAR(255) NULL" in content
+    assert "`related_chunk_ids_json` TEXT NULL" in content
+    assert "`docling_refs_json` TEXT NULL" in content
     assert "`raw_text` LONGTEXT NOT NULL" in content
     # Collapsed duplicates removed
     assert "`neurotype`" not in content
@@ -236,8 +242,10 @@ def test_app_modules_observability_instrumentation():
     # Check processor classes
     assert hasattr(proc.MySQLMetadataManager, "store_document_nontextual_data")
     assert hasattr(proc.MySQLMetadataManager, "wipe_all_data")
-    assert hasattr(proc.QdrantVectorManager, "upsert_entries")
-    assert hasattr(proc.QdrantVectorManager, "wipe_collection")
+    assert hasattr(proc.TopLevelQdrantVectorStore, "add_documents")
+    assert hasattr(proc.TopLevelQdrantVectorStore, "similarity_search_with_score")
+    assert callable(proc.create_qdrant_vector_store)
+    assert callable(proc.wipe_qdrant_collection)
     assert hasattr(proc.LangChainIngestionWorkflow, "invoke")
     assert hasattr(proc.LangChainIngestionWorkflow, "batch")
     assert callable(proc.ingest_file)
@@ -532,6 +540,39 @@ def test_cli_targeting_flags_and_database_override():
     wipe_m_args = parser.parse_args(["--wipe-mysql-only", "--db-url", "sqlite:///custom.db"])
     assert wipe_m_args.wipe_mysql_only is True
     assert wipe_m_args.db_url == "sqlite:///custom.db"
+
+
+def test_env_configuration_centralized():
+    """Verify .env declares all configuration keys and app/config.py contains no hardcoded passwords."""
+    env_file = Path(".env")
+    assert env_file.exists(), ".env file must exist at project root"
+
+    env_keys = set()
+    for line in env_file.read_text(encoding="utf-8").splitlines():
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#") and "=" in stripped:
+            env_keys.add(stripped.split("=", 1)[0].strip())
+
+    for expected_key in (
+        "GEMINI_API_KEY",
+        "COHERE_API_KEY",
+        "QDRANT_API_KEY",
+        "MYSQL_PASSWORD",
+        "TABLE_NAME_DOCUMENTS",
+        "TABLE_NAME_CHUNKS",
+        "TABLE_NAME_TABLES",
+        "TABLE_NAME_IMAGES",
+        "TABLE_NAME_FORMULAS",
+        "COHERE_RERANK_MODEL",
+        "COHERE_RERANK_TOP_N",
+        "COHERE_RERANK_MAX_TOKENS_PER_DOC",
+        "LANGCHAIN_API_KEY",
+    ):
+        assert expected_key in env_keys, f"Expected '{expected_key}' to be declared in .env"
+
+    cfg_src = Path("app/config.py").read_text(encoding="utf-8")
+    assert 'MYSQL_PASSWORD = os.getenv("MYSQL_PASSWORD", "")' in cfg_src
+    assert 'COHERE_API_KEY = os.getenv("COHERE_API_KEY")' in cfg_src
 
 
 if __name__ == "__main__":
