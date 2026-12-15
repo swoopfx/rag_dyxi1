@@ -3,18 +3,20 @@
 Architecture & Scope:
 - Summary-Indexed Multi-Vector Architecture:
   * Embedded summaries of structured tables, images, and LaTeX-formatted formulas are
-    stored in Qdrant via `langchain_qdrant.QdrantVectorStore` (`TopLevelQdrantVectorStore`)
-    while keeping metadata fields at the Qdrant payload top level for hard filtering.
+    stored in the configured vector database (`Qdrant` or `Weaviate`, selected via
+    `VECTOR_DB_PROVIDER` in `.env`) while keeping 3-layer metadata fields at the payload
+    top level for hard filtering and BM25 lexical search.
   * Complete, intact, uncorrupted raw tables (full Markdown, raw JSON data rows, and HTML),
     images, and LaTeX formulas are persisted in MySQL (with SQLite resilience fallback),
     indexed by deterministic identifiers (`table_id`, `image_id`, `formula_id`, `chunk_id`).
 - Query-Time Multi-Vector Retrieval & Lexical BM25 Fallback:
-  * Dense semantic retrieval runs through `TopLevelQdrantVectorStore.similarity_search_with_score`
-    using `GeminiMultimodalEmbeddings` (with automatic Jina AI fallout).
-  * Lexical metadata search runs via Qdrant `TextQuery` when available or `MatchText` scroll
-    with Okapi BM25 ranking under `qdrant-client` 1.15.x, then hydrates intact records from MySQL.
+  * Dense semantic retrieval runs through `BaseVectorStoreManager.similarity_search`
+    (`QdrantVectorStoreManager` or `WeaviateVectorStoreManager`) using
+    `GeminiMultimodalEmbeddings` (with automatic Jina AI fallout).
+  * Lexical metadata search runs via native Qdrant `TextQuery` / `MatchText` Okapi BM25
+    or native Weaviate `bm25` query, then hydrates intact records from MySQL.
 - Composable LangChain LCEL Workflow:
-  * Chained runnables: load -> chunk -> prepare LangChain Documents -> store (MySQL + QdrantVectorStore).
+  * Chained runnables: load -> chunk -> prepare LangChain Documents -> store (MySQL + Vector DB).
 - Logfire Distributed Observability:
   * Instrumenting every span with service name 'rag-ingestion-service'.
 """
@@ -22,11 +24,9 @@ Architecture & Scope:
 from __future__ import annotations
 
 import argparse
-from collections import Counter
 import contextlib
 import datetime
 import json
-import math
 import os
 from pathlib import Path
 import re
@@ -52,15 +52,10 @@ import sqlalchemy
 from sqlalchemy import BigInteger, Boolean, Column, DateTime, Integer, String, Text, create_engine
 from sqlalchemy.orm import declarative_base, sessionmaker
 
-# Qdrant Vector DB & LangChain QdrantVectorStore imports
-from qdrant_client import QdrantClient
-from qdrant_client.http import models as qdrant_models
-
 # LangChain LCEL & VectorStore imports
 from langchain_core.documents import Document
 from langchain_core.embeddings import Embeddings
 from langchain_core.runnables import RunnableLambda
-from langchain_qdrant import QdrantVectorStore
 
 # Project internal imports
 from app.config import settings
@@ -81,6 +76,33 @@ from app.ingestion.metadata_optimizer import (
     enrich_multimodal_element_summary,
     extract_document_level_tags,
 )
+from app.ingestion.vector_stores import (
+    BM25Hit,
+    BaseVectorStoreManager,
+    DEFAULT_QDRANT_PAYLOAD_INDEXES,
+    DEFAULT_WEAVIATE_PROPERTIES,
+    DEFAULT_WEAVIATE_PROPERTY_NAMES,
+    QdrantVectorStoreManager,
+    TopLevelQdrantVectorStore,
+    TopLevelWeaviateVectorStore,
+    WeaviateVectorStoreManager,
+    build_qdrant_filter,
+    build_weaviate_filter,
+    create_qdrant_vector_store,
+    create_vector_store,
+    create_vector_store_manager,
+    create_weaviate_vector_store,
+    ensure_qdrant_collection,
+    ensure_qdrant_payload_indexes,
+    ensure_weaviate_collection,
+    get_active_vector_db_provider,
+    logfire,
+    logfire_span,
+    normalize_weaviate_collection_name,
+    to_valid_uuid,
+    wipe_qdrant_collection,
+    wipe_weaviate_collection,
+)
 from app.services.retreival.embeddings import (
     DEFAULT_DIMENSION,
     DEFAULT_FALLBACK_MODEL,
@@ -100,41 +122,6 @@ INGESTION_SERVICE_NAME = getattr(
     settings, "LOGFIRE_INGESTION_SERVICE_NAME", "rag-ingestion-service"
 )
 
-try:
-    import logfire
-
-    _logfire_token = getattr(settings, "LOGFIRE_TOKEN",
-                             None) or os.getenv("LOGFIRE_TOKEN")
-    logfire.configure(
-        send_to_logfire="if-token-present",
-        token=_logfire_token,
-        service_name=INGESTION_SERVICE_NAME,
-    )
-except Exception:
-    logfire = None
-
-
-class _NoopSpan:
-    """No-op span placeholder for when Logfire is unavailable."""
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        return False
-
-    def set_attribute(self, key: str, value: Any) -> None:
-        pass
-
-    def set_attributes(self, attributes: Dict[str, Any]) -> None:
-        pass
-
-    def record_exception(self, exception: BaseException) -> None:
-        pass
-
-
-_NOOP_SPAN = _NoopSpan()
-
 
 def _utc_now() -> datetime.datetime:
     """Return timezone-aware UTC datetime for timestamps and SQLAlchemy defaults."""
@@ -147,8 +134,8 @@ def _compute_document_id(path_or_name: Union[str, Path]) -> str:
 
 
 def _compute_point_id(entry_id: str) -> str:
-    """Derive a deterministic UUID5 Qdrant point ID for idempotent upserts."""
-    return str(uuid.uuid5(uuid.NAMESPACE_DNS, entry_id))
+    """Derive a deterministic UUID5 vector point/object ID for idempotent upserts."""
+    return to_valid_uuid(entry_id)
 
 
 def _safe_json_load(raw: Optional[str], default: Any) -> Any:
@@ -166,21 +153,7 @@ def _redact_db_url(db_url: str) -> str:
     return re.sub(r"://([^:/@]+):([^@]+)@", r"://\1:***@", str(db_url))
 
 
-@contextlib.contextmanager
-def _logfire_span(name: str, **kwargs: Any):
-    """Context manager for Logfire distributed tracing and span telemetry."""
-    if logfire is not None:
-        try:
-            cm = logfire.span(name, **kwargs)
-        except Exception:
-            cm = None
-
-        if cm is not None:
-            with cm as span:
-                yield span
-            return
-
-    yield _NOOP_SPAN
+_logfire_span = logfire_span
 
 
 # ==============================================================================
@@ -215,7 +188,7 @@ class ExtractedTableRecord(Base):
     """SQL lookup table storing complete, intact structured tables indexed by table_id.
 
     Stores the full, uncorrupted Markdown, HTML representation, raw rows JSON,
-    and the summary that was embedded into Qdrant for semantic search matching.
+    and the summary that was embedded into the vector DB (Qdrant / Weaviate) for semantic search matching.
     """
 
     __tablename__ = settings.TABLE_NAME_TABLES
@@ -226,7 +199,7 @@ class ExtractedTableRecord(Base):
     table_index = Column(Integer, nullable=False)
     page_no = Column(Integer, nullable=True)
     caption = Column(Text, nullable=True)
-    summary = Column(Text, nullable=True)  # Embedded in Qdrant
+    summary = Column(Text, nullable=True)  # Embedded in Vector DB (Qdrant / Weaviate)
     markdown = Column(Text, nullable=False)  # Full intact Markdown table
     html = Column(Text, nullable=True)  # Full intact HTML table
     # Full intact raw rows & headers JSON
@@ -251,7 +224,7 @@ class ExtractedImageRecord(Base):
     caption = Column(Text, nullable=True)
     # AI-generated visual description from Gemini Flash Vision
     description = Column(Text, nullable=True)
-    summary = Column(Text, nullable=True)  # Embedded in Qdrant
+    summary = Column(Text, nullable=True)  # Embedded in Vector DB (Qdrant / Weaviate)
     label = Column(String(64), default="picture", nullable=False)
     width = Column(Integer, nullable=True)
     height = Column(Integer, nullable=True)
@@ -276,14 +249,14 @@ class ExtractedFormulaRecord(Base):
     page_no = Column(Integer, nullable=True)
     latex = Column(Text, nullable=False)  # Full raw LaTeX formula string
     context = Column(Text, nullable=True)
-    summary = Column(Text, nullable=True)  # Embedded in Qdrant
+    summary = Column(Text, nullable=True)  # Embedded in Vector DB (Qdrant / Weaviate)
     bbox_json = Column(Text, nullable=True)
     created_at = Column(
         DateTime, default=_utc_now, nullable=False)
 
 
 class ChunkMetadataRecord(Base):
-    """SQL lookup table storing 3-layer educational/neuroscience chunk data linked to Qdrant."""
+    """SQL lookup table storing 3-layer educational/neuroscience chunk data linked to Qdrant/Weaviate."""
 
     __tablename__ = settings.TABLE_NAME_CHUNKS
 
@@ -810,6 +783,7 @@ class MySQLMetadataManager:
             "chunk_id": record.chunk_id,
             "document_id": record.document_id,
             "qdrant_point_id": record.qdrant_point_id,
+            "vector_point_id": record.qdrant_point_id,
             "chunk_index": record.chunk_index,
             # Layer 1
             "summary": record.summary,
@@ -933,393 +907,57 @@ class MySQLMetadataManager:
 
 
 # ==============================================================================
-# LANGCHAIN QDRANT VECTOR STORE & COLLECTION HELPERS
+# VECTOR STORE STORAGE WIPE HELPERS (QDRANT / WEAVIATE)
 # ==============================================================================
-
-
-def _build_text_index_params() -> qdrant_models.TextIndexParams:
-    """Build TextIndexParams compatible with qdrant-client 1.15.x and >=1.16 BM25 scoring."""
-    if hasattr(qdrant_models, "TextScoringParams") and hasattr(qdrant_models, "TextScoringType"):
-        return qdrant_models.TextIndexParams(
-            type=qdrant_models.TextIndexType.TEXT,
-            scoring=qdrant_models.TextScoringParams(
-                type=qdrant_models.TextScoringType.BM25
-            ),
-        )
-    return qdrant_models.TextIndexParams(type=qdrant_models.TextIndexType.TEXT)
-
-
-DEFAULT_QDRANT_PAYLOAD_INDEXES: Dict[str, Any] = {
-    "content_type": qdrant_models.PayloadSchemaType.KEYWORD,
-    # Layer 1 provenance & Layer 2 full-text indexes
-    "summary": _build_text_index_params(),
-    "structured_metadata_text": _build_text_index_params(),
-    "prepended_metadata_header": _build_text_index_params(),
-    # Layer 2 — Structured metadata (hard filtering)
-    "age_band": qdrant_models.PayloadSchemaType.KEYWORD,
-    "neurotypes": qdrant_models.PayloadSchemaType.KEYWORD,
-    "cognitive_domains": qdrant_models.PayloadSchemaType.KEYWORD,
-    "support_focus": qdrant_models.PayloadSchemaType.KEYWORD,
-    "audience": qdrant_models.PayloadSchemaType.KEYWORD,
-    "doc_type": qdrant_models.PayloadSchemaType.KEYWORD,
-    "category": qdrant_models.PayloadSchemaType.KEYWORD,
-    "is_deprecated": qdrant_models.PayloadSchemaType.BOOL,
-    # Layer 3 — Traceability, evidence & Docling chunk relationships
-    "document_id": qdrant_models.PayloadSchemaType.KEYWORD,
-    "chunk_id": qdrant_models.PayloadSchemaType.KEYWORD,
-    "table_id": qdrant_models.PayloadSchemaType.KEYWORD,
-    "image_id": qdrant_models.PayloadSchemaType.KEYWORD,
-    "formula_id": qdrant_models.PayloadSchemaType.KEYWORD,
-    "source_file": qdrant_models.PayloadSchemaType.KEYWORD,
-    "page_numbers": qdrant_models.PayloadSchemaType.INTEGER,
-    "entities": qdrant_models.PayloadSchemaType.KEYWORD,
-    "evidence_source": qdrant_models.PayloadSchemaType.KEYWORD,
-    "section_path": qdrant_models.PayloadSchemaType.KEYWORD,
-    "prev_chunk_id": qdrant_models.PayloadSchemaType.KEYWORD,
-    "next_chunk_id": qdrant_models.PayloadSchemaType.KEYWORD,
-    "parent_chunk_id": qdrant_models.PayloadSchemaType.KEYWORD,
-    "related_chunk_ids": qdrant_models.PayloadSchemaType.KEYWORD,
-    "docling_self_refs": qdrant_models.PayloadSchemaType.KEYWORD,
-    "docling_parent_refs": qdrant_models.PayloadSchemaType.KEYWORD,
-    "docling_labels": qdrant_models.PayloadSchemaType.KEYWORD,
-}
-
-
-class TopLevelQdrantVectorStore(QdrantVectorStore):
-    """LangChain QdrantVectorStore keeping metadata fields at the Qdrant payload top level.
-
-    Preserves compatibility with existing Qdrant collections, top-level payload indexes,
-    BM25 full-text indexes, and `build_qdrant_filter` field paths.
-    """
-
-    @staticmethod
-    def _build_payloads(
-        texts: Sequence[str],
-        metadatas: Optional[List[Dict[str, Any]]],
-        content_payload_key: str,
-        metadata_payload_key: str,
-    ) -> List[Dict[str, Any]]:
-        payloads: List[Dict[str, Any]] = []
-        for i, text in enumerate(texts):
-            if text is None:
-                raise ValueError(
-                    "At least one of the texts is None. Please remove it before "
-                    "calling .from_texts or .add_texts."
-                )
-            payload = dict(metadatas[i]) if metadatas is not None else {}
-            if content_payload_key:
-                payload.setdefault(content_payload_key, text)
-            payloads.append(payload)
-        return payloads
-
-    @classmethod
-    def _document_from_point(
-        cls,
-        scored_point: Any,
-        collection_name: str,
-        content_payload_key: str,
-        metadata_payload_key: str,
-    ) -> Document:
-        raw_payload = dict(scored_point.payload or {})
-        nested = raw_payload.get(metadata_payload_key)
-        metadata = dict(nested) if isinstance(nested, dict) else raw_payload
-        metadata["_id"] = scored_point.id
-        metadata["_collection_name"] = collection_name
-        page_content = (
-            raw_payload.get(content_payload_key)
-            or raw_payload.get("raw_text")
-            or raw_payload.get("summary")
-            or ""
-        )
-        return Document(page_content=page_content, metadata=metadata)
-
-
-def _init_qdrant_client(
-    endpoint: Optional[str] = None,
-    api_key: Optional[str] = None,
-    local_path: Optional[str] = None,
-    timeout: Optional[float] = None,
-) -> QdrantClient:
-    """Initialize Qdrant client with cloud REST connection and local storage fallback."""
-    resolved_endpoint = endpoint or settings.QDRANT_CLUSTER_ENDPOINT
-    resolved_api_key = api_key or settings.QDRANT_API_KEY
-    resolved_local_path = (
-        local_path or getattr(settings, "QDRANT_LOCAL_PATH", "./qdrant_storage") or "./qdrant_storage"
-    )
-    resolved_timeout = timeout or getattr(settings, "QDRANT_TIMEOUT_SECONDS", 25.0)
-
-    if resolved_endpoint:
-        logger.info(
-            f"Connecting to Qdrant cluster at {resolved_endpoint} (REST mode)...")
-        try:
-            client = QdrantClient(
-                url=resolved_endpoint,
-                api_key=resolved_api_key,
-                prefer_grpc=False,
-                timeout=resolved_timeout,
-            )
-            client.get_collections()
-            logger.info("Successfully connected to Qdrant cluster.")
-            return client
-        except Exception as e:
-            logger.warning(
-                f"Could not connect to Qdrant cluster ({e}). "
-                f"Falling back to local persistent Qdrant at '{resolved_local_path}'..."
-            )
-            return QdrantClient(path=resolved_local_path)
-
-    logger.info(
-        f"No QDRANT_CLUSTER_ENDPOINT set. Initializing local Qdrant at '{resolved_local_path}'"
-    )
-    return QdrantClient(path=resolved_local_path)
-
-
-def ensure_qdrant_payload_indexes(client: QdrantClient, collection_name: str) -> None:
-    """Create Qdrant payload indexes for fast hard filtering on structured attributes."""
-    if not hasattr(client, "create_payload_index"):
-        return
-    for field_name, schema_type in DEFAULT_QDRANT_PAYLOAD_INDEXES.items():
-        try:
-            client.create_payload_index(
-                collection_name=collection_name,
-                field_name=field_name,
-                field_schema=schema_type,
-            )
-        except Exception as idx_err:
-            logger.debug(
-                f"Skipping/ignoring payload index '{field_name}' on '{collection_name}': {idx_err}"
-            )
-
-
-def _resolve_distance(distance: Optional[qdrant_models.Distance] = None) -> qdrant_models.Distance:
-    """Resolve Qdrant distance metric from explicit override or settings.QDRANT_DISTANCE_METRIC."""
-    if distance is not None:
-        return distance
-    raw = str(getattr(settings, "QDRANT_DISTANCE_METRIC", "Cosine") or "Cosine").strip().upper()
-    return getattr(qdrant_models.Distance, raw, qdrant_models.Distance.COSINE)
-
-
-def _collection_exists(client: QdrantClient, collection_name: str) -> bool:
-    """Check whether a Qdrant collection exists, supporting both live and mock clients."""
-    if hasattr(client, "collection_exists"):
-        return bool(client.collection_exists(collection_name))
-    return collection_name in [c.name for c in client.get_collections().collections]
-
-
-def _get_collection_points_count(client: QdrantClient, collection_name: str) -> int:
-    """Safely inspect point count on a Qdrant collection, returning 0 if unavailable."""
-    try:
-        col_info = client.get_collection(collection_name=collection_name)
-        return col_info.points_count or 0
-    except Exception:
-        return 0
-
-
-def ensure_qdrant_collection(
-    client: QdrantClient,
-    collection_name: str,
-    vector_size: int = DEFAULT_DIMENSION,
-    distance: Optional[qdrant_models.Distance] = None,
-) -> str:
-    """Ensure the target Qdrant collection exists with required dimensionality and payload indexes."""
-    resolved_distance = _resolve_distance(distance)
-    with _logfire_span("qdrant.ensure_collection", collection=collection_name, vector_size=vector_size):
-        try:
-            if not _collection_exists(client, collection_name):
-                logger.info(
-                    f"Creating Qdrant collection '{collection_name}' with dim={vector_size}, distance={resolved_distance}..."
-                )
-                client.create_collection(
-                    collection_name=collection_name,
-                    vectors_config=qdrant_models.VectorParams(
-                        size=vector_size, distance=resolved_distance
-                    ),
-                )
-            ensure_qdrant_payload_indexes(client, collection_name)
-            return collection_name
-        except Exception as e:
-            logger.error(
-                f"Failed to verify/create Qdrant collection '{collection_name}': {e}"
-            )
-            raise
-
-
-def create_qdrant_vector_store(
-    collection_name: Optional[str] = None,
-    embedding: Optional[Embeddings] = None,
-    prefer_fallback: bool = False,
-    primary_model: str = DEFAULT_PRIMARY_MODEL,
-    fallback_model: str = DEFAULT_FALLBACK_MODEL,
-    dimension: int = DEFAULT_DIMENSION,
-    endpoint: Optional[str] = None,
-    api_key: Optional[str] = None,
-    client: Optional[QdrantClient] = None,
-    ensure_collection_exists: bool = True,
-    validate_embeddings: bool = True,
-) -> TopLevelQdrantVectorStore:
-    """Construct a LangChain `QdrantVectorStore` configured with top-level payload storage."""
-    target_col = (
-        collection_name
-        or getattr(settings, "QDRANT_COLLECTION", "dyxi_stag")
-        or "dyxi_stag"
-    )
-    qd_client = client or _init_qdrant_client(endpoint=endpoint, api_key=api_key)
-    if ensure_collection_exists:
-        ensure_qdrant_collection(qd_client, target_col, vector_size=dimension)
-    active_embedding = embedding
-    if active_embedding is None and validate_embeddings:
-        active_embedding = GeminiMultimodalEmbeddings(
-            model=primary_model,
-            fallback_model=fallback_model,
-            dimension=dimension,
-            prefer_fallback=prefer_fallback,
-        )
-    return TopLevelQdrantVectorStore(
-        client=qd_client,
-        collection_name=target_col,
-        embedding=active_embedding,
-        validate_embeddings=validate_embeddings,
-        validate_collection_config=False,
-    )
-
-
-def _resolve_vector_store(
-    vector_store: Optional[QdrantVectorStore] = None,
-    collection_name: Optional[str] = None,
-    embedding: Optional[Embeddings] = None,
-    prefer_fallback: bool = False,
-    primary_model: str = DEFAULT_PRIMARY_MODEL,
-    fallback_model: str = DEFAULT_FALLBACK_MODEL,
-    dimension: int = DEFAULT_DIMENSION,
-    ensure_collection_exists: bool = True,
-    validate_embeddings: bool = True,
-) -> QdrantVectorStore:
-    """Return a ready `QdrantVectorStore`, honoring collection and embedding overrides."""
-    if vector_store is None:
-        return create_qdrant_vector_store(
-            collection_name=collection_name,
-            embedding=embedding,
-            prefer_fallback=prefer_fallback,
-            primary_model=primary_model,
-            fallback_model=fallback_model,
-            dimension=dimension,
-            ensure_collection_exists=ensure_collection_exists,
-            validate_embeddings=validate_embeddings,
-        )
-
-    target_col = collection_name or vector_store.collection_name
-    active_embedding = embedding if embedding is not None else vector_store.embeddings
-    if (
-        embedding is None
-        and isinstance(active_embedding, GeminiMultimodalEmbeddings)
-        and active_embedding.prefer_fallback != prefer_fallback
-    ):
-        active_embedding = GeminiMultimodalEmbeddings(
-            model=active_embedding.model,
-            fallback_model=active_embedding.fallback_model,
-            dimension=active_embedding.dimension,
-            prefer_fallback=prefer_fallback,
-        )
-    elif validate_embeddings and active_embedding is None:
-        active_embedding = GeminiMultimodalEmbeddings(
-            model=primary_model,
-            fallback_model=fallback_model,
-            dimension=dimension,
-            prefer_fallback=prefer_fallback,
-        )
-
-    if ensure_collection_exists:
-        ensure_qdrant_collection(vector_store.client, target_col, vector_size=dimension)
-
-    if (
-        target_col == vector_store.collection_name
-        and active_embedding is vector_store.embeddings
-    ):
-        return vector_store
-
-    return TopLevelQdrantVectorStore(
-        client=vector_store.client,
-        collection_name=target_col,
-        embedding=active_embedding,
-        validate_embeddings=validate_embeddings,
-        validate_collection_config=False,
-    )
-
-
-def wipe_qdrant_collection(
-    vector_store: Optional[QdrantVectorStore] = None,
-    collection_name: Optional[str] = None,
-    vector_size: int = DEFAULT_DIMENSION,
-    distance: Optional[qdrant_models.Distance] = None,
-) -> bool:
-    """Delete and recreate target collection in Qdrant, completely wiping all points."""
-    vs = _resolve_vector_store(
-        vector_store=vector_store,
-        collection_name=collection_name,
-        dimension=vector_size,
-        ensure_collection_exists=False,
-        validate_embeddings=False,
-    )
-    col = vs.collection_name
-    with _logfire_span("qdrant.wipe_collection", collection=col):
-        try:
-            if _collection_exists(vs.client, col):
-                logger.warning(
-                    f"Deleting existing Qdrant collection '{col}' for clean re-install..."
-                )
-                vs.client.delete_collection(collection_name=col)
-            ensure_qdrant_collection(
-                vs.client,
-                collection_name=col,
-                vector_size=vector_size,
-                distance=distance,
-            )
-            points_count = _get_collection_points_count(vs.client, col)
-            logger.info(
-                f"Successfully wiped and re-created empty Qdrant collection '{col}' (points: {points_count})."
-            )
-            return True
-        except Exception as e:
-            logger.error(
-                f"Failed to wipe/recreate Qdrant collection '{col}': {e}"
-            )
-            raise
 
 
 def wipe_all_storage(
     collection_name: Optional[str] = None,
     mysql_manager: Optional[MySQLMetadataManager] = None,
-    vector_store: Optional[QdrantVectorStore] = None,
+    vector_store: Optional[Any] = None,
+    vector_store_manager: Optional[BaseVectorStoreManager] = None,
+    vector_db_provider: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Wipe all data across both Qdrant vector database and MySQL metadata database."""
+    """Wipe all data across the configured vector database (Qdrant or Weaviate) and MySQL."""
     db_mgr = mysql_manager or MySQLMetadataManager()
-    vs = _resolve_vector_store(
+    manager = create_vector_store_manager(
+        provider=vector_db_provider,
+        vector_store_manager=vector_store_manager,
         vector_store=vector_store,
         collection_name=collection_name,
         ensure_collection_exists=False,
         validate_embeddings=False,
     )
-    target_col = vs.collection_name
+    target_col = manager.collection_name
+    provider = manager.provider_name
 
     logger.warning(
-        f"Initiating full wipe across Qdrant collection '{target_col}' and "
+        f"Initiating full wipe across {provider} collection '{target_col}' and "
         "MySQL metadata store..."
     )
-    with _logfire_span("storage.wipe_all", collection=target_col):
+    with _logfire_span("storage.wipe_all", collection=target_col, vector_db=provider):
         mysql_stats = db_mgr.wipe_all_data()
-        wipe_qdrant_collection(vector_store=vs, collection_name=target_col)
-        qdrant_points = _get_collection_points_count(vs.client, target_col)
+        manager.wipe_collection(collection_name=target_col)
+        remaining_points = manager.get_points_count(collection_name=target_col)
 
         logger.info(
-            f"Full storage wipe completed successfully: Qdrant collection '{target_col}' recreated (points: {qdrant_points}), "
-            f"MySQL purged ({mysql_stats})."
+            f"Full storage wipe completed successfully: {provider} collection '{target_col}' recreated "
+            f"(points: {remaining_points}), MySQL purged ({mysql_stats})."
         )
-        return {
+        result: Dict[str, Any] = {
             "status": "success",
-            "qdrant_collection_wiped": target_col,
-            "qdrant_points_remaining": qdrant_points,
+            "vector_db_provider": provider,
+            "collection_wiped": target_col,
+            "points_remaining": remaining_points,
             "mysql_deleted": mysql_stats,
         }
+        if provider == "qdrant":
+            result["qdrant_collection_wiped"] = target_col
+            result["qdrant_points_remaining"] = remaining_points
+        else:
+            result["weaviate_collection_wiped"] = target_col
+            result["weaviate_objects_remaining"] = remaining_points
+        return result
 
 
 # ==============================================================================
@@ -1340,6 +978,9 @@ class FileIngestionSummary(BaseModel):
     vectors_count: int
     model_used: str
     db_engine: str
+    vector_db: Optional[str] = Field(
+        default=None, description="Active vector database provider ('qdrant' or 'weaviate')"
+    )
     time_taken_seconds: float
     total_tokens: int = Field(
         default=0, description="Total tokens consumed across all text chunks")
@@ -1366,6 +1007,9 @@ class DirectoryIngestionSummary(BaseModel):
     total_formulas: int
     total_vectors: int
     model_used: str
+    vector_db: Optional[str] = Field(
+        default=None, description="Active vector database provider ('qdrant' or 'weaviate')"
+    )
     duration_seconds: float
     total_tokens: int = Field(
         default=0, description="Total tokens consumed across all files")
@@ -1397,13 +1041,16 @@ class LangChainIngestionWorkflow:
     3. `_prepare_documents_step`: builds `langchain_core.documents.Document` objects and
        deterministic UUID5 point IDs for text chunks and multimodal summaries.
     4. `_store_step`: persists intact non-textual records and chunk metadata in MySQL,
-       and embeds + upserts all Documents via `TopLevelQdrantVectorStore.add_documents`.
+       and embeds + upserts all Documents via the configured `BaseVectorStoreManager`
+       (`QdrantVectorStoreManager` or `WeaviateVectorStoreManager` per `.env`).
     """
 
     def __init__(
         self,
         mysql_manager: Optional[MySQLMetadataManager] = None,
-        vector_store: Optional[QdrantVectorStore] = None,
+        vector_store: Optional[Any] = None,
+        vector_store_manager: Optional[BaseVectorStoreManager] = None,
+        vector_db_provider: Optional[str] = None,
         prefer_fallback: bool = False,
         primary_model: str = DEFAULT_PRIMARY_MODEL,
         fallback_model: str = DEFAULT_FALLBACK_MODEL,
@@ -1441,10 +1088,16 @@ class LangChainIngestionWorkflow:
         )
         effective_embedding = (
             vector_store.embeddings
-            if vector_store is not None and vector_store.embeddings is not None
-            else self.embeddings_adapter
+            if vector_store is not None and getattr(vector_store, "embeddings", None) is not None
+            else (
+                vector_store_manager.embeddings
+                if vector_store_manager is not None and vector_store_manager.embeddings is not None
+                else self.embeddings_adapter
+            )
         )
-        self.vector_store = _resolve_vector_store(
+        self.vector_store_manager = create_vector_store_manager(
+            provider=vector_db_provider,
+            vector_store_manager=vector_store_manager,
             vector_store=vector_store,
             collection_name=collection_name,
             embedding=effective_embedding,
@@ -1454,7 +1107,9 @@ class LangChainIngestionWorkflow:
             dimension=self.dimension,
             ensure_collection_exists=True,
         )
-        self.collection_name = self.vector_store.collection_name
+        self.vector_db_provider = self.vector_store_manager.provider_name
+        self.vector_store = self.vector_store_manager.vector_store
+        self.collection_name = self.vector_store_manager.collection_name
 
         # Build LCEL runnable sequence
         self.chain = self._build_chain()
@@ -1535,10 +1190,18 @@ class LangChainIngestionWorkflow:
 
         # 1. Text Chunks: dense vector embeds Layer 1; payload stores deduplicated Layer 2 + Layer 3
         for chunk in chunks:
+            chunk_payload = (
+                chunk.to_weaviate_properties(
+                    document_id=doc_id,
+                    include_embedding_text=False,
+                )
+                if self.vector_db_provider == "weaviate"
+                else chunk.to_vector_payload(document_id=doc_id)
+            )
             _append_document(
                 entry_id=chunk.chunk_id,
                 text_to_embed=chunk.embedding_text,
-                payload=chunk.to_qdrant_payload(document_id=doc_id),
+                payload=chunk_payload,
             )
 
         page_to_chunk_ids: Dict[int, List[str]] = {}
@@ -1712,7 +1375,7 @@ class LangChainIngestionWorkflow:
         if chunks:
             self.mysql_manager.store_document_chunks(mysql_result["document_id"], chunks)
 
-        # 2. Embed and upsert Documents into Qdrant via langchain_qdrant.QdrantVectorStore
+        # 2. Embed and upsert Documents into the configured Vector DB (Qdrant or Weaviate)
         vectors_count = 0
         if documents:
             if len(documents) != len(point_ids):
@@ -1720,19 +1383,27 @@ class LangChainIngestionWorkflow:
                     f"Documents count ({len(documents)}) does not match point_ids count ({len(point_ids)})"
                 )
             with _logfire_span(
-                "qdrant.add_documents",
+                f"{self.vector_db_provider}.add_documents",
                 collection=self.collection_name,
                 total_points=len(documents),
                 model=model_used,
+                vector_db=self.vector_db_provider,
             ):
-                added_ids = self.vector_store.add_documents(
-                    documents=documents,
-                    ids=point_ids,
-                    batch_size=64,
-                )
+                if self.vector_store is self.vector_store_manager.vector_store:
+                    added_ids = self.vector_store_manager.add_documents(
+                        documents=documents,
+                        ids=point_ids,
+                        batch_size=64,
+                    )
+                else:
+                    added_ids = self.vector_store.add_documents(
+                        documents=documents,
+                        ids=point_ids,
+                        batch_size=64,
+                    )
                 vectors_count = len(added_ids)
                 logger.info(
-                    f"Upserted {vectors_count} vectors into Qdrant collection '{self.collection_name}'."
+                    f"Upserted {vectors_count} vectors into {self.vector_db_provider} collection '{self.collection_name}'."
                 )
 
         elapsed = time.time() - start_time
@@ -1750,6 +1421,7 @@ class LangChainIngestionWorkflow:
             vectors_count=vectors_count,
             model_used=model_used,
             db_engine=mysql_result["db_engine"],
+            vector_db=self.vector_db_provider,
             time_taken_seconds=round(elapsed, 2),
             total_tokens=total_tokens,
             avg_tokens_per_chunk=avg_tokens,
@@ -1782,6 +1454,7 @@ class LangChainIngestionWorkflow:
                 "ingestion.vectors_count": summary.vectors_count,
                 "ingestion.model_used": summary.model_used,
                 "ingestion.db_engine": summary.db_engine,
+                "ingestion.vector_db": self.vector_db_provider,
                 "ingestion.time_taken_seconds": summary.time_taken_seconds,
                 "ingestion.throughput_chunks_per_sec": summary.throughput_chunks_per_sec,
                 "ingestion.throughput_tokens_per_sec": summary.throughput_tokens_per_sec,
@@ -1789,7 +1462,7 @@ class LangChainIngestionWorkflow:
             logger.info(
                 f"[Logfire] Ingested '{summary.file_name}': {summary.chunks_count} chunks created, "
                 f"{summary.total_tokens} tokens consumed (~{summary.avg_tokens_per_chunk:.1f} tok/chunk), "
-                f"{summary.vectors_count} vectors indexed in Qdrant ({summary.model_used}), "
+                f"{summary.vectors_count} vectors indexed in {self.vector_db_provider} ({summary.model_used}), "
                 f"{summary.tables_count} tables, {summary.images_count} images, {summary.formulas_count} formulas in MySQL "
                 f"in {summary.time_taken_seconds}s ({summary.throughput_tokens_per_sec:.1f} tokens/s)."
             )
@@ -1811,7 +1484,9 @@ def ingest_file(
     prefer_fallback: bool = False,
     collection_name: Optional[str] = None,
     mysql_manager: Optional[MySQLMetadataManager] = None,
-    vector_store: Optional[QdrantVectorStore] = None,
+    vector_store: Optional[Any] = None,
+    vector_store_manager: Optional[BaseVectorStoreManager] = None,
+    vector_db_provider: Optional[str] = None,
     enable_metadata_prepending: bool = getattr(
         settings, "ENABLE_METADATA_PREPENDING", True),
     enable_llm_tagging: bool = getattr(
@@ -1819,10 +1494,12 @@ def ingest_file(
     tagging_model: Optional[str] = None,
     tagging_fallback_model: Optional[str] = None,
 ) -> FileIngestionSummary:
-    """Ingest a single document into Qdrant (summary vectors) and MySQL (intact non-textual data)."""
+    """Ingest a single document into the configured Vector DB (Qdrant/Weaviate) and MySQL."""
     workflow = LangChainIngestionWorkflow(
         mysql_manager=mysql_manager,
         vector_store=vector_store,
+        vector_store_manager=vector_store_manager,
+        vector_db_provider=vector_db_provider,
         prefer_fallback=prefer_fallback,
         collection_name=collection_name,
         enable_metadata_prepending=enable_metadata_prepending,
@@ -1843,7 +1520,9 @@ def ingest_directory(
     collection_name: Optional[str] = None,
     ignore_errors: bool = True,
     mysql_manager: Optional[MySQLMetadataManager] = None,
-    vector_store: Optional[QdrantVectorStore] = None,
+    vector_store: Optional[Any] = None,
+    vector_store_manager: Optional[BaseVectorStoreManager] = None,
+    vector_db_provider: Optional[str] = None,
     enable_metadata_prepending: bool = getattr(
         settings, "ENABLE_METADATA_PREPENDING", True),
     enable_llm_tagging: bool = getattr(
@@ -1851,29 +1530,7 @@ def ingest_directory(
     tagging_model: Optional[str] = None,
     tagging_fallback_model: Optional[str] = None,
 ) -> DirectoryIngestionSummary:
-    """Recursively read documents in directory (or specific sub-directory) and ingest into Qdrant & MySQL.
-
-    Args:
-        directory_path: Root directory containing documents (default: DATA).
-        sub_dir: Optional specific subdirectory within directory_path (e.g. 'finetunes', 'noisy').
-                 When provided, only files in this targeted subdirectory are scanned and ingested.
-        max_files: Optional ceiling on the number of files to process.
-        wipe: If True, completely wipes all data in the target Qdrant collection and MySQL metadata
-              store before re-installing and ingesting the new set of data.
-        recursive: Whether to scan subdirectories recursively.
-        prefer_fallback: Whether to route embeddings to the fallback/fallout model.
-        collection_name: Target Qdrant collection override (defaults to settings.QDRANT_COLLECTION or 'dyxi_stag').
-        ignore_errors: Whether to continue processing remaining files if an individual file fails.
-        mysql_manager: Optional shared MySQL manager.
-        vector_store: Optional shared QdrantVectorStore.
-        enable_metadata_prepending: Whether to prepend metadata to chunk text before passing to embedding model.
-        enable_llm_tagging: Whether to run lightweight fast LLM to extract structured tags (category, entities, is_deprecated).
-        tagging_model: Optional model for chunk metadata tagging.
-        tagging_fallback_model: Optional fallback model for chunk metadata tagging.
-
-    Returns:
-        DirectoryIngestionSummary summarizing counts of files, chunks, tables, formulas, and vectors.
-    """
+    """Recursively read documents in directory (or specific sub-directory) and ingest into Vector DB & MySQL."""
     base_dir=Path(directory_path).resolve()
     if sub_dir:
         target_dir=(base_dir / sub_dir).resolve()
@@ -1892,24 +1549,27 @@ def ingest_directory(
     active_model=DEFAULT_FALLBACK_MODEL if prefer_fallback else DEFAULT_PRIMARY_MODEL
 
     db_mgr = mysql_manager or MySQLMetadataManager()
-    vs = _resolve_vector_store(
+    manager = create_vector_store_manager(
+        provider=vector_db_provider,
+        vector_store_manager=vector_store_manager,
         vector_store=vector_store,
         collection_name=collection_name,
         prefer_fallback=prefer_fallback,
         ensure_collection_exists=not wipe,
     )
-    active_col = vs.collection_name
+    active_col = manager.collection_name
+    active_provider = manager.provider_name
 
     # 1. Execute Wipe if requested
     if wipe:
         logger.warning(
-            f"[WIPE TRIGGERED] Purging all points in Qdrant collection '{active_col}' "
+            f"[WIPE TRIGGERED] Purging all points in {active_provider} collection '{active_col}' "
             "and all records in MySQL metadata tables..."
         )
         wipe_all_storage(
             collection_name=active_col,
             mysql_manager=db_mgr,
-            vector_store=vs,
+            vector_store_manager=manager,
         )
 
     logger.info(
@@ -1956,12 +1616,13 @@ def ingest_directory(
                 total_formulas=0,
                 total_vectors=0,
                 model_used=active_model,
+                vector_db=active_provider,
                 duration_seconds=0.0,
             )
 
         workflow = LangChainIngestionWorkflow(
             mysql_manager=db_mgr,
-            vector_store=vs,
+            vector_store_manager=manager,
             prefer_fallback=prefer_fallback,
             collection_name=active_col,
             enable_metadata_prepending=enable_metadata_prepending,
@@ -2021,7 +1682,8 @@ def ingest_directory(
             "ingestion.total_formulas": total_formulas,
             "ingestion.total_vectors": total_vectors,
             "ingestion.model_used": active_model,
-            "ingestion.qdrant_collection": active_col,
+            "ingestion.vector_db": active_provider,
+            "ingestion.vector_collection": active_col,
             "ingestion.duration_seconds": duration,
             "ingestion.throughput_chunks_per_sec": throughput_chunks,
             "ingestion.throughput_tokens_per_sec": throughput_tokens,
@@ -2037,7 +1699,7 @@ def ingest_directory(
             f"  Total Tokens Consumed:   {total_tokens} (avg {avg_tokens_per_chunk:.1f} tok/chunk, {avg_tokens_per_file:.1f} tok/file)\n"
             f"  Total Embedded Tokens:   {total_embedded_tokens}\n"
             f"  Structured Data (MySQL): {total_tables} tables, {total_images} images, {total_formulas} formulas\n"
-            f"  Vectors Indexed (Qdrant):{total_vectors} vectors in collection '{active_col}' ({active_model})\n"
+            f"  Vectors Indexed ({active_provider}): {total_vectors} vectors in collection '{active_col}' ({active_model})\n"
             f"  Total Duration:          {duration}s\n"
             f"  Throughput:              {throughput_chunks:.2f} chunks/s, {throughput_tokens:.1f} tokens/s\n"
             f"===================================================================="
@@ -2054,6 +1716,7 @@ def ingest_directory(
             total_formulas=total_formulas,
             total_vectors=total_vectors,
             model_used=active_model,
+            vector_db=active_provider,
             duration_seconds=duration,
             total_tokens=total_tokens,
             avg_tokens_per_chunk=avg_tokens_per_chunk,
@@ -2071,85 +1734,21 @@ def ingest_directory(
 # ==============================================================================
 
 
-_SINGULAR_TO_PLURAL_FILTER_KEYS = {
-    "entity": "entities",
-    "neurotype": "neurotypes",
-    "cognitive_domain": "cognitive_domains",
-}
-
-
-def build_qdrant_filter(
-    metadata_filters: Optional[Dict[str, Any]]=None,
-    category: Optional[str]=None,
-    exclude_deprecated: bool=False,
-    entity: Optional[str]=None,
-) -> Optional[qdrant_models.Filter]:
-    """Construct a Qdrant Filter from Layer 2 structured & Layer 3 traceability attributes.
-
-    Supports multi-value array keys (`neurotypes`, `cognitive_domains`, `entities`) with both
-    singular (`neurotype`, `cognitive_domain`, `entity`) and plural filter values, scalar keys
-    (`age_band`, `support_focus`, `audience`, `doc_type`, `category`, `is_deprecated`, `content_type`,
-    `document_id`, `source_file`, `evidence_source`), list values (`MatchAny`), and numeric range
-    dicts (`{"gte": ..., "lte": ...}`).
-    """
-    combined: Dict[str, Any]=dict(metadata_filters or {})
-    if exclude_deprecated and "is_deprecated" not in combined:
-        combined["is_deprecated"]=False
-    if category is not None and "category" not in combined:
-        combined["category"]=category
-    if entity is not None and "entities" not in combined and "entity" not in combined:
-        combined["entities"]=entity
-
-    conditions: List[qdrant_models.FieldCondition]=[]
-    for raw_key, val in combined.items():
-        if val is None:
-            continue
-        key=_SINGULAR_TO_PLURAL_FILTER_KEYS.get(str(raw_key), str(raw_key))
-
-        if isinstance(val, dict):
-            range_kwargs={
-                rk: rv for rk, rv in val.items() if rk in {"gt", "gte", "lt", "lte"} and rv is not None
-            }
-            if range_kwargs:
-                conditions.append(
-                    qdrant_models.FieldCondition(
-                        key=key,
-                        range=qdrant_models.Range(**range_kwargs),
-                    )
-                )
-        elif isinstance(val, (list, tuple, set)):
-            items=[v for v in val if v is not None]
-            if items:
-                conditions.append(
-                    qdrant_models.FieldCondition(
-                        key=key,
-                        match=qdrant_models.MatchAny(any=items),
-                    )
-                )
-        else:
-            conditions.append(
-                qdrant_models.FieldCondition(
-                    key=key,
-                    match=qdrant_models.MatchValue(value=val),
-                )
-            )
-
-    return qdrant_models.Filter(must=conditions) if conditions else None
-
-
 def retrieve_similar_chunks(
     query: str,
     top_k: int = 5,
     prefer_fallback: bool = False,
     collection_name: Optional[str] = None,
-    vector_store: Optional[QdrantVectorStore] = None,
+    vector_store: Optional[Any] = None,
+    vector_store_manager: Optional[BaseVectorStoreManager] = None,
+    vector_db_provider: Optional[str] = None,
     mysql_manager: Optional[MySQLMetadataManager] = None,
     category: Optional[str] = None,
     exclude_deprecated: bool = False,
     entity: Optional[str] = None,
     metadata_filters: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
-    """Retrieve semantically relevant items via `QdrantVectorStore` and hydrate intact data from MySQL."""
+    """Retrieve semantically relevant items via the active vector database and hydrate intact data from MySQL."""
     if top_k <= 0 or not query or not query.strip():
         return []
 
@@ -2157,41 +1756,38 @@ def retrieve_similar_chunks(
         settings, "USE_FALLOUT_MODEL", False)
     active_model = DEFAULT_FALLBACK_MODEL if active_fallback else DEFAULT_PRIMARY_MODEL
 
+    manager = create_vector_store_manager(
+        provider=vector_db_provider,
+        vector_store_manager=vector_store_manager,
+        vector_store=vector_store,
+        collection_name=collection_name,
+        prefer_fallback=active_fallback,
+        ensure_collection_exists=False,
+        validate_embeddings=True,
+    )
+
     with _logfire_span(
         "retrieval.retrieve_similar_chunks",
         query=query,
         top_k=top_k,
         prefer_fallback=active_fallback,
         model=active_model,
+        vector_db=manager.provider_name,
         category=category,
         exclude_deprecated=exclude_deprecated,
         entity=entity,
     ):
-        vs = _resolve_vector_store(
-            vector_store=vector_store,
-            collection_name=collection_name,
-            prefer_fallback=active_fallback,
-            ensure_collection_exists=False,
-            validate_embeddings=True,
-        )
-
-        # Build metadata filter conditions
-        qdrant_filter = build_qdrant_filter(
-            metadata_filters=metadata_filters,
+        scored_docs = manager.similarity_search(
+            query=query,
+            top_k=top_k,
             category=category,
             exclude_deprecated=exclude_deprecated,
             entity=entity,
-        )
-
-        # Query Qdrant via langchain_qdrant.QdrantVectorStore
-        scored_docs = vs.similarity_search_with_score(
-            query=query,
-            k=top_k,
-            filter=qdrant_filter,
+            metadata_filters=metadata_filters,
         )
 
         db_mgr = mysql_manager or MySQLMetadataManager()
-        return _hydrate_qdrant_hits(scored_docs, db_mgr)
+        return _hydrate_vector_hits(scored_docs, db_mgr)
 
 
 def _normalize_hit(hit: Any) -> tuple[Any, float, Dict[str, Any]]:
@@ -2395,11 +1991,11 @@ def _hydrate_text_chunk_hit(
     )
 
 
-def _hydrate_qdrant_hits(
+def _hydrate_vector_hits(
     hits: Sequence[Any],
     db_mgr: MySQLMetadataManager,
 ) -> List[Dict[str, Any]]:
-    """Augment QdrantVectorStore `(Document, score)` tuples or ScoredPoints with intact MySQL records."""
+    """Augment vector DB `(Document, score)` tuples, ScoredPoints, or BM25Hits with intact MySQL records."""
     results: List[Dict[str, Any]] = []
 
     for hit in hits:
@@ -2461,101 +2057,14 @@ def _hydrate_qdrant_hits(
     return results
 
 
-class _BM25Hit:
-    """Lightweight scored point container used by the qdrant-client 1.15.x BM25 fallback."""
-
-    __slots__ = ("id", "score", "payload")
-
-    def __init__(self, hit_id: Any, score: float, payload: Dict[str, Any]):
-        self.id = hit_id
-        self.score = score
-        self.payload = payload
-
-
-def _bm25_scroll_search(
-    client: QdrantClient,
-    collection_name: str,
-    query: str,
-    field: str,
-    qdrant_filter: Optional[qdrant_models.Filter],
-    top_k: int,
-    bm25_k: Optional[float] = None,
-    bm25_b: Optional[float] = None,
-) -> List[_BM25Hit]:
-    """Fallback lexical BM25 search using MatchText scroll + Okapi BM25 scoring (qdrant-client 1.15.x)."""
-    raw_tokens = re.findall(r"[A-Za-z0-9]+", query)
-    query_tokens = [t.lower() for t in raw_tokens]
-    if not query_tokens:
-        return []
-
-    unique_q_tokens = list(dict.fromkeys(query_tokens))
-    match_variants = list(dict.fromkeys([*raw_tokens, *query_tokens]))
-    must_clauses = list(qdrant_filter.must) if qdrant_filter and qdrant_filter.must else []
-    should_clauses = [
-        qdrant_models.FieldCondition(key=field, match=qdrant_models.MatchText(text=tok))
-        for tok in match_variants
-    ]
-    scroll_filter = qdrant_models.Filter(must=must_clauses or None, should=should_clauses)
-    records, _ = client.scroll(
-        collection_name=collection_name,
-        scroll_filter=scroll_filter,
-        limit=max(top_k * 20, 200),
-        with_payload=True,
-        with_vectors=False,
-    )
-    if not records:
-        # Local in-memory Qdrant uses case-sensitive MatchText; fall back to hard filter + BM25 scoring
-        records, _ = client.scroll(
-            collection_name=collection_name,
-            scroll_filter=qdrant_filter,
-            limit=max(top_k * 50, 500),
-            with_payload=True,
-            with_vectors=False,
-        )
-    if not records:
-        return []
-
-    doc_tokens_list = [
-        re.findall(r"[a-z0-9]+", str((rec.payload or {}).get(field) or "").lower())
-        for rec in records
-    ]
-    num_docs = len(records)
-    avg_dl = sum(len(toks) for toks in doc_tokens_list) / max(num_docs, 1)
-    k1 = bm25_k if bm25_k is not None else 1.2
-    b = bm25_b if bm25_b is not None else 0.75
-    df_counts = {
-        qt: sum(1 for toks in doc_tokens_list if qt in toks)
-        for qt in unique_q_tokens
-    }
-
-    scored_hits: List[_BM25Hit] = []
-    for rec, doc_toks in zip(records, doc_tokens_list):
-        if not doc_toks:
-            continue
-        tf_map = Counter(doc_toks)
-        dl = len(doc_toks)
-        score = 0.0
-        for qt in query_tokens:
-            tf = tf_map.get(qt, 0)
-            if tf == 0:
-                continue
-            df = df_counts.get(qt, 0)
-            idf = math.log((num_docs - df + 0.5) / (df + 0.5) + 1.0)
-            denom = tf + k1 * (1.0 - b + b * (dl / max(avg_dl, 1e-9)))
-            score += idf * ((tf * (k1 + 1.0)) / max(denom, 1e-9))
-        if score > 0.0:
-            scored_hits.append(_BM25Hit(rec.id, score, dict(rec.payload or {})))
-
-    scored_hits.sort(key=lambda h: h.score, reverse=True)
-    return scored_hits[:top_k]
-
-
 def search_structured_metadata_bm25(
     query: str,
     top_k: int = 5,
     field: str = "structured_metadata_text",
     collection_name: Optional[str] = None,
-    vector_store: Optional[QdrantVectorStore] = None,
+    vector_store: Optional[Any] = None,
+    vector_store_manager: Optional[BaseVectorStoreManager] = None,
+    vector_db_provider: Optional[str] = None,
     mysql_manager: Optional[MySQLMetadataManager] = None,
     category: Optional[str] = None,
     exclude_deprecated: bool = False,
@@ -2566,70 +2075,45 @@ def search_structured_metadata_bm25(
 ) -> List[Dict[str, Any]]:
     """Run BM25 full-text ranking over `structured_metadata_text` (or `prepended_metadata_header`).
 
-    Uses native Qdrant `TextQuery` when supported (`qdrant-client` >= 1.16) and falls back to
-    `MatchText` scroll + Okapi BM25 ranking on `qdrant-client` 1.15.x.
+    Delegates to the configured vector database backend (`QdrantVectorStoreManager` or
+    `WeaviateVectorStoreManager`) and hydrates intact records from MySQL.
     """
     if top_k <= 0 or not query or not query.strip():
         return []
+
+    manager = create_vector_store_manager(
+        provider=vector_db_provider,
+        vector_store_manager=vector_store_manager,
+        vector_store=vector_store,
+        collection_name=collection_name,
+        ensure_collection_exists=False,
+        validate_embeddings=False,
+    )
 
     with _logfire_span(
         "retrieval.search_structured_metadata_bm25",
         query=query,
         field=field,
         top_k=top_k,
+        vector_db=manager.provider_name,
         category=category,
         exclude_deprecated=exclude_deprecated,
         entity=entity,
     ):
-        vs = _resolve_vector_store(
-            vector_store=vector_store,
-            collection_name=collection_name,
-            ensure_collection_exists=False,
-            validate_embeddings=False,
-        )
-        col = vs.collection_name
-
-        qdrant_filter = build_qdrant_filter(
-            metadata_filters=metadata_filters,
+        matched_points = manager.bm25_search(
+            query=query,
+            top_k=top_k,
+            field=field,
             category=category,
             exclude_deprecated=exclude_deprecated,
             entity=entity,
+            metadata_filters=metadata_filters,
+            bm25_k=bm25_k,
+            bm25_b=bm25_b,
         )
 
-        if hasattr(qdrant_models, "TextQuery"):
-            if bm25_k is not None or bm25_b is not None:
-                bm25_params = qdrant_models.Bm25Params(k=bm25_k, b=bm25_b)
-                text_query = qdrant_models.TextQuery(
-                    text=qdrant_models.TextQueryInput(
-                        query=query,
-                        scoring=qdrant_models.Bm25Scoring(bm25=bm25_params),
-                    )
-                )
-            else:
-                text_query = qdrant_models.TextQuery(text=query)
-
-            matched_points: Sequence[Any] = vs.client.query_points(
-                collection_name=col,
-                query=text_query,
-                using=field,
-                query_filter=qdrant_filter,
-                limit=top_k,
-                with_payload=True,
-            ).points
-        else:
-            matched_points = _bm25_scroll_search(
-                client=vs.client,
-                collection_name=col,
-                query=query,
-                field=field,
-                qdrant_filter=qdrant_filter,
-                top_k=top_k,
-                bm25_k=bm25_k,
-                bm25_b=bm25_b,
-            )
-
         db_mgr = mysql_manager or MySQLMetadataManager()
-        return _hydrate_qdrant_hits(matched_points, db_mgr)
+        return _hydrate_vector_hits(matched_points, db_mgr)
 
 
 def build_augmented_llm_context(
@@ -2637,7 +2121,9 @@ def build_augmented_llm_context(
     top_k: int = 5,
     prefer_fallback: bool = False,
     collection_name: Optional[str] = None,
-    vector_store: Optional[QdrantVectorStore] = None,
+    vector_store: Optional[Any] = None,
+    vector_store_manager: Optional[BaseVectorStoreManager] = None,
+    vector_db_provider: Optional[str] = None,
     mysql_manager: Optional[MySQLMetadataManager] = None,
     category: Optional[str] = None,
     exclude_deprecated: bool = False,
@@ -2651,6 +2137,8 @@ def build_augmented_llm_context(
         prefer_fallback=prefer_fallback,
         collection_name=collection_name,
         vector_store=vector_store,
+        vector_store_manager=vector_store_manager,
+        vector_db_provider=vector_db_provider,
         mysql_manager=mysql_manager,
         category=category,
         exclude_deprecated=exclude_deprecated,
@@ -2693,7 +2181,15 @@ def build_augmented_llm_context(
 def build_cli_parser() -> argparse.ArgumentParser:
     """Build CLI argument parser for ingestion, wiping, index maintenance, and retrieval testing."""
     parser=argparse.ArgumentParser(
-        description="Neurodivergent Education & Developmental Neuroscience RAG Ingestion Engine (Summary-Indexed Qdrant + MySQL Lookup)"
+        description="Neurodivergent Education & Developmental Neuroscience RAG Ingestion Engine (Summary-Indexed Qdrant/Weaviate + MySQL Lookup)"
+    )
+    parser.add_argument(
+        "--vector-db",
+        "--provider",
+        type=str,
+        default=None,
+        choices=["qdrant", "weaviate"],
+        help="Vector database provider override ('qdrant' or 'weaviate'). Defaults to .env VECTOR_DB_PROVIDER.",
     )
     parser.add_argument(
         "--data-dir",
@@ -2713,8 +2209,8 @@ def build_cli_parser() -> argparse.ArgumentParser:
         "--collection",
         "-c",
         type=str,
-        default=getattr(settings, "QDRANT_COLLECTION", "dyxi_stag"),
-        help="Target Qdrant collection / vector index name (default: dyxi_stag)",
+        default=None,
+        help="Target vector collection/index name override (defaults to QDRANT_COLLECTION or WEAVIATE_COLLECTION)",
     )
     parser.add_argument(
         "--database",
@@ -2733,27 +2229,30 @@ def build_cli_parser() -> argparse.ArgumentParser:
         "--wipe",
         "-w",
         action="store_true",
-        help="Wipe target Qdrant collection and MySQL database (wipes only if no source target is specified, otherwise wipes before ingesting)",
+        help="Wipe target vector collection and MySQL database (wipes only if no source target is specified, otherwise wipes before ingesting)",
     )
     parser.add_argument(
         "--wipe-only",
         action="store_true",
-        help="Wipe target Qdrant collection and MySQL database without performing ingestion",
+        help="Wipe target vector collection and MySQL database without performing ingestion",
     )
     parser.add_argument(
         "--wipe-qdrant-only",
+        "--wipe-vector-only",
+        "--wipe-weaviate-only",
+        dest="wipe_qdrant_only",
         action="store_true",
-        help="Wipe and recreate ONLY the target Qdrant collection (--collection) without touching MySQL",
+        help="Wipe and recreate ONLY the target vector collection (--collection) without touching MySQL",
     )
     parser.add_argument(
         "--wipe-mysql-only",
         action="store_true",
-        help="Wipe ONLY the target MySQL/SQLite relational tables (--database/--db-url) without touching Qdrant",
+        help="Wipe ONLY the target MySQL/SQLite relational tables (--database/--db-url) without touching the vector DB",
     )
     parser.add_argument(
         "--recreate-indexes",
         action="store_true",
-        help="Ensure/rebuild Qdrant payload indexes on the target collection without deleting vectors",
+        help="Ensure/rebuild payload indexes or schema properties on the target collection without deleting vectors",
     )
     parser.add_argument(
         "--sub-dir",
@@ -2861,7 +2360,7 @@ def build_cli_parser() -> argparse.ArgumentParser:
 
 
 def _parse_cli_metadata_filters(args: argparse.Namespace) -> Dict[str, Any]:
-    """Build structured Qdrant metadata filter dict from CLI arguments."""
+    """Build structured vector metadata filter dict from CLI arguments."""
     def _expand_multi(raw_vals: Optional[Sequence[str]]) -> Optional[Any]:
         if not raw_vals:
             return None
@@ -2896,112 +2395,124 @@ def main(argv: Optional[Sequence[str]]=None) -> None:
 
     db_mgr = MySQLMetadataManager(
         database_url=args.db_url, database_name=args.database)
-    vector_store = create_qdrant_vector_store(
+    manager = create_vector_store_manager(
+        provider=args.vector_db,
         collection_name=args.collection,
         prefer_fallback=args.fallout,
         ensure_collection_exists=False,
     )
+    target_collection = manager.collection_name
+    active_provider = manager.provider_name
 
-    # Determine if this invocation is a standalone maintenance or query operation
-    explicit_data_dir = any(arg in arg_list for arg in ("--data-dir", "-d"))
-    explicit_ingest_target = (
-        explicit_data_dir
-        or bool(args.file)
-        or bool(args.sub_dir)
-        or (args.max_files is not None)
-    )
-    wipe_only = args.wipe_only or (args.wipe and not explicit_ingest_target)
-    query_only = bool(args.query) and not explicit_ingest_target and not (
-        wipe_only or args.wipe_qdrant_only or args.wipe_mysql_only or args.recreate_indexes
-    )
-
-    if args.recreate_indexes:
-        ensure_qdrant_collection(vector_store.client, collection_name=args.collection)
-        print("\n--- QDRANT PAYLOAD INDEXES VERIFIED/RECREATED ---")
-        print(json.dumps({"collection": args.collection, "indexes": list(
-            DEFAULT_QDRANT_PAYLOAD_INDEXES.keys())}, indent=2))
-        if not explicit_ingest_target and not args.query and not (wipe_only or args.wipe_qdrant_only or args.wipe_mysql_only):
-            return
-
-    if args.wipe_qdrant_only:
-        wipe_qdrant_collection(vector_store=vector_store, collection_name=args.collection)
-        print("\n--- QDRANT COLLECTION WIPE SUMMARY ---")
-        print(json.dumps(
-            {"status": "success", "qdrant_collection_wiped": args.collection}, indent=2))
-        if not explicit_ingest_target and not args.query and not args.wipe_mysql_only:
-            return
-
-    if args.wipe_mysql_only:
-        mysql_stats = db_mgr.wipe_all_data()
-        print("\n--- MYSQL RELATIONAL WIPE SUMMARY ---")
-        print(json.dumps({"status": "success",
-              "mysql_deleted": mysql_stats}, indent=2))
-        if not explicit_ingest_target and not args.query:
-            return
-
-    if wipe_only:
-        wipe_result = wipe_all_storage(
-            collection_name=args.collection,
-            mysql_manager=db_mgr,
-            vector_store=vector_store,
+    try:
+        # Determine if this invocation is a standalone maintenance or query operation
+        explicit_data_dir = any(arg in arg_list for arg in ("--data-dir", "-d"))
+        explicit_ingest_target = (
+            explicit_data_dir
+            or bool(args.file)
+            or bool(args.sub_dir)
+            or (args.max_files is not None)
         )
-        print("\n--- STORAGE WIPE SUMMARY ---")
-        print(json.dumps(wipe_result, indent=2))
-        if not args.query:
-            return
-    elif args.file:
-        if args.wipe:
-            wipe_all_storage(
-                collection_name=args.collection,
+        wipe_only = args.wipe_only or (args.wipe and not explicit_ingest_target)
+        query_only = bool(args.query) and not explicit_ingest_target and not (
+            wipe_only or args.wipe_qdrant_only or args.wipe_mysql_only or args.recreate_indexes
+        )
+
+        if args.recreate_indexes:
+            indexed_fields = manager.ensure_indexes(collection_name=target_collection)
+            print(f"\n--- {active_provider.upper()} INDEXES / SCHEMA VERIFIED/RECREATED ---")
+            print(json.dumps({
+                "vector_db": active_provider,
+                "collection": target_collection,
+                "indexes": indexed_fields,
+            }, indent=2))
+            if not explicit_ingest_target and not args.query and not (wipe_only or args.wipe_qdrant_only or args.wipe_mysql_only):
+                return
+
+        if args.wipe_qdrant_only:
+            manager.wipe_collection(collection_name=target_collection)
+            print(f"\n--- {active_provider.upper()} COLLECTION WIPE SUMMARY ---")
+            print(json.dumps({
+                "status": "success",
+                "vector_db": active_provider,
+                "collection_wiped": target_collection,
+            }, indent=2))
+            if not explicit_ingest_target and not args.query and not args.wipe_mysql_only:
+                return
+
+        if args.wipe_mysql_only:
+            mysql_stats = db_mgr.wipe_all_data()
+            print("\n--- MYSQL RELATIONAL WIPE SUMMARY ---")
+            print(json.dumps({"status": "success",
+                  "mysql_deleted": mysql_stats}, indent=2))
+            if not explicit_ingest_target and not args.query:
+                return
+
+        if wipe_only:
+            wipe_result = wipe_all_storage(
+                collection_name=target_collection,
                 mysql_manager=db_mgr,
-                vector_store=vector_store,
+                vector_store_manager=manager,
             )
-        res = ingest_file(
-            file_path=args.file,
-            prefer_fallback=args.fallout,
-            collection_name=args.collection,
-            mysql_manager=db_mgr,
-            vector_store=vector_store,
-            enable_metadata_prepending=not args.no_prepending,
-            enable_llm_tagging=not args.no_tagging,
-        )
-        print("\n--- FILE INGESTION SUMMARY ---")
-        print(json.dumps(res.model_dump(), indent=2))
-    elif not query_only:
-        summary = ingest_directory(
-            directory_path=args.data_dir,
-            sub_dir=args.sub_dir,
-            max_files=args.max_files,
-            wipe=args.wipe,
-            recursive=not args.non_recursive,
-            prefer_fallback=args.fallout,
-            collection_name=args.collection,
-            mysql_manager=db_mgr,
-            vector_store=vector_store,
-            enable_metadata_prepending=not args.no_prepending,
-            enable_llm_tagging=not args.no_tagging,
-        )
-        print("\n--- DIRECTORY INGESTION SUMMARY ---")
-        print(json.dumps(summary.model_dump(), indent=2))
+            print("\n--- STORAGE WIPE SUMMARY ---")
+            print(json.dumps(wipe_result, indent=2))
+            if not args.query:
+                return
+        elif args.file:
+            if args.wipe:
+                wipe_all_storage(
+                    collection_name=target_collection,
+                    mysql_manager=db_mgr,
+                    vector_store_manager=manager,
+                )
+            res = ingest_file(
+                file_path=args.file,
+                prefer_fallback=args.fallout,
+                collection_name=target_collection,
+                mysql_manager=db_mgr,
+                vector_store_manager=manager,
+                enable_metadata_prepending=not args.no_prepending,
+                enable_llm_tagging=not args.no_tagging,
+            )
+            print("\n--- FILE INGESTION SUMMARY ---")
+            print(json.dumps(res.model_dump(), indent=2))
+        elif not query_only:
+            summary = ingest_directory(
+                directory_path=args.data_dir,
+                sub_dir=args.sub_dir,
+                max_files=args.max_files,
+                wipe=args.wipe,
+                recursive=not args.non_recursive,
+                prefer_fallback=args.fallout,
+                collection_name=target_collection,
+                mysql_manager=db_mgr,
+                vector_store_manager=manager,
+                enable_metadata_prepending=not args.no_prepending,
+                enable_llm_tagging=not args.no_tagging,
+            )
+            print("\n--- DIRECTORY INGESTION SUMMARY ---")
+            print(json.dumps(summary.model_dump(), indent=2))
 
-    if args.query:
-        cli_filters = _parse_cli_metadata_filters(args)
+        if args.query:
+            cli_filters = _parse_cli_metadata_filters(args)
 
-        print(f"\n--- TESTING RETRIEVAL FOR QUERY: '{args.query}' ---")
-        augmented = build_augmented_llm_context(
-            query=args.query,
-            top_k=args.top_k,
-            prefer_fallback=args.fallout,
-            collection_name=args.collection,
-            vector_store=vector_store,
-            mysql_manager=db_mgr,
-            category=args.category,
-            exclude_deprecated=args.exclude_deprecated,
-            entity=args.entity,
-            metadata_filters=cli_filters or None,
-        )
-        print("\n--- GENERATED LLM CONTEXT ---")
-        print(augmented["llm_context_string"])
+            print(f"\n--- TESTING RETRIEVAL ({active_provider.upper()}) FOR QUERY: '{args.query}' ---")
+            augmented = build_augmented_llm_context(
+                query=args.query,
+                top_k=args.top_k,
+                prefer_fallback=args.fallout,
+                collection_name=target_collection,
+                vector_store_manager=manager,
+                mysql_manager=db_mgr,
+                category=args.category,
+                exclude_deprecated=args.exclude_deprecated,
+                entity=args.entity,
+                metadata_filters=cli_filters or None,
+            )
+            print("\n--- GENERATED LLM CONTEXT ---")
+            print(augmented["llm_context_string"])
+    finally:
+        manager.close()
 
 
 if __name__ == "__main__":

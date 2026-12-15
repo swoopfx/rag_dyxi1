@@ -1,12 +1,12 @@
 # Neurodivergent Education & Developmental Neuroscience RAG: Architecture, Traceability & Runnable Scripts
 
-This document specifies the complete technical architecture, contextual metadata prepending + separated hard-filtering contract, bidirectional MySQL $\leftrightarrow$ Qdrant (`dyxi_stag`) traceability, database schema, and **all runnable CLI/PowerShell/Bash scripts** for ingestion, wiping, index maintenance, and targeting specific collections, indexes, or databases.
+This document specifies the complete technical architecture, contextual metadata prepending + separated hard-filtering contract, dual vector database support (**Qdrant** `dyxi_stag` & **Weaviate** `DyxiStag` selected via `.env` `VECTOR_DB_PROVIDER`), bidirectional MySQL $\leftrightarrow$ Vector DB traceability, database schema, and **all runnable CLI/PowerShell/Bash scripts**.
 
 ---
 
 ## 1. Architectural Design
 
-### 1.1 Three-Layer Separated Architecture: Semantic Vectors + Hard Filters + Traceability
+### 1.1 Three-Layer Separated Architecture & Modular Vector DB Backends
 
 See [INGESTION_DATA_LAYERS.md](file:///c:/llm/RAG/docs/INGESTION_DATA_LAYERS.md) for the complete field-by-field reference specification.
 
@@ -15,11 +15,11 @@ When a future query-time `LLMQuery` router splits a user prompt into structured 
 - **User Question**: *"What sensory-friendly process art activities help a 4-year-old autistic child?"*
 - **Router Extraction**: `filter = {"neurotypes": ["Autism"], "age_band": "2-6"}`, `semantic_query = "sensory-friendly process art activities"`
 
-standard naive chunking loses document-level context across paragraphs, while mixing filter tags or duplicated fields into raw text pollutes embeddings and bloats payloads. This system solves both problems using a **three-layer non-duplicated contract**:
+standard naive chunking loses document-level context across paragraphs, while mixing filter tags or duplicated fields into raw text pollutes embeddings and bloats payloads. This system solves both problems using a **three-layer non-duplicated contract** backed by a **pluggable vector store abstraction** ([vector_stores/](file:///c:/llm/RAG/app/ingestion/vector_stores/__init__.py)):
 
 1. **Layer 1 — Semantic Embedding Before Vectorization** ([chunker.py](file:///c:/llm/RAG/app/ingestion/chunking/chunker.py), [metadata_optimizer.py](file:///c:/llm/RAG/app/ingestion/metadata_optimizer.py)):
-   - [chunk_document](file:///c:/llm/RAG/app/ingestion/chunking/chunker.py#L1380) and [chunk_text](file:///c:/llm/RAG/app/ingestion/chunking/chunker.py#L1202) run [enrich_chunks_with_contextual_metadata](file:///c:/llm/RAG/app/ingestion/chunking/chunker.py#L1175) by default (`enable_metadata_optimization=True`, `enable_prepending=True`).
-   - Extracts document-level context once ([extract_document_level_tags](file:///c:/llm/RAG/app/ingestion/metadata_optimizer.py#L885)) and merges it with chunk-level / element-level tags ([merge_metadata_tags](file:///c:/llm/RAG/app/ingestion/metadata_optimizer.py#L345)), so attributes like `neurotypes=["Autism", "ADHD"]`, `cognitive_domains=["Tactile Processing", "Emotional Regulation"]`, or `age_band="2-6"` propagate even to chunks, tables, images, and formulas that do not repeat them locally.
+   - [chunk_document](file:///c:/llm/RAG/app/ingestion/chunking/chunker.py#L1408) and [chunk_text](file:///c:/llm/RAG/app/ingestion/chunking/chunker.py#L1230) run [enrich_chunks_with_contextual_metadata](file:///c:/llm/RAG/app/ingestion/chunking/chunker.py#L1175) by default (`enable_metadata_optimization=True`, `enable_prepending=True`).
+   - Extracts document-level context once ([extract_document_level_tags](file:///c:/llm/RAG/app/ingestion/metadata_optimizer.py)) and merges it with chunk-level / element-level tags ([merge_metadata_tags](file:///c:/llm/RAG/app/ingestion/metadata_optimizer.py)), so attributes like `neurotypes=["Autism", "ADHD"]`, `cognitive_domains=["Tactile Processing", "Emotional Regulation"]`, or `age_band="2-6"` propagate even to chunks, tables, images, and formulas that do not repeat them locally.
    - `format_prepended_chunk_text` injects **only Layer 1 signals** (`headings`, `domain_terminology`, `summary`) around `contextualized_text` inside `chunk.prepended_text` (`chunk.embedding_text`):
      ```text
      [Semantic Context | Headings: Open-ended process art | Domain Terminology: sensory modulation, tactile defensiveness, open-ended process art | Summary: NAEYC describes process art as choice-driven and open-ended.]
@@ -27,13 +27,13 @@ standard naive chunking loses document-level context across paragraphs, while mi
      Open-ended process art NAEYC describes process art as choice-driven and open-ended...
      ```
    - Layer 2 filter tags (`neurotypes`, `age_band`, `is_deprecated`, etc.) and Layer 3 identifiers (`source_file`, `chunk_id`) are omitted from the embedded string so vector similarity reflects pure semantic meaning.
-2. **Layer 2 (Structured Filters) & Layer 3 (Traceability & Evidence) via `langchain_qdrant.QdrantVectorStore`** ([processor.py](file:///c:/llm/RAG/app/ingestion/processor.py)):
-   - `LangChainIngestionWorkflow` wraps `langchain_qdrant.QdrantVectorStore` via `TopLevelQdrantVectorStore` ([processor.py](file:///c:/llm/RAG/app/ingestion/processor.py)), overriding `_build_payloads` and `_document_from_point` so LangChain `Document.metadata` fields sit flat at the Qdrant payload top level (preserving existing collections, payload index paths, and `build_qdrant_filter` keys) rather than nesting under `"metadata"`.
-   - `ProcessedChunk.to_qdrant_payload` ([chunker.py](file:///c:/llm/RAG/app/ingestion/chunking/chunker.py)) stores `content_type`, Layer 1 provenance/lexical fields (`summary`, `prepended_metadata_header`), Layer 2 (`age_band`, `neurotypes`, `cognitive_domains`, `support_focus`, `audience`, `doc_type`, `category`, `is_deprecated`, `structured_metadata_text`), and Layer 3 (`document_id`, `chunk_id`, `source_file`, `page_numbers`, `entities`, `evidence_source`, `section_path`, `prev_chunk_id`, `next_chunk_id`, `parent_chunk_id`, `related_chunk_ids`, `docling_*`, `raw_text`) with zero duplicated alias fields (`text`, `neurotype`, `cognitive_domain`, `structured_metadata`, `attributes` removed).
-   - `ensure_qdrant_payload_indexes` (called by `ensure_qdrant_collection` and `create_qdrant_vector_store`) registers Qdrant `KEYWORD`, `INTEGER`, `BOOL`, and `TEXT` (`_build_text_index_params` with BM25 scoring on `qdrant-client >= 1.16` or `TextIndexType.TEXT` on `qdrant-client 1.15.x`) payload indexes so Qdrant Cloud and server instances execute hard `FieldCondition` filters (supporting singular `"neurotype"` / `"cognitive_domain"` / `"entity"` query aliases) with minimal latency.
-   - Table, image, and formula summaries go through `enrich_multimodal_element_summary` ([metadata_optimizer.py](file:///c:/llm/RAG/app/ingestion/metadata_optimizer.py)) so filtered queries also match multimodal elements.
+2. **Layer 2 (Structured Filters) & Layer 3 (Traceability) via `BaseVectorStoreManager`** ([vector_stores/base.py](file:///c:/llm/RAG/app/ingestion/vector_stores/base.py)):
+   - **Backend Selector (`.env` `VECTOR_DB_PROVIDER`)**: [processor.py](file:///c:/llm/RAG/app/ingestion/processor.py) calls `create_vector_store_manager()` ([vector_stores/__init__.py](file:///c:/llm/RAG/app/ingestion/vector_stores/__init__.py)), which reads `settings.VECTOR_DB_PROVIDER` (`"qdrant"` or `"weaviate"`) from `.env` and instantiates the corresponding manager:
+   - **Qdrant Backend (`QdrantVectorStoreManager` & `TopLevelQdrantVectorStore`)** ([qdrant_store.py](file:///c:/llm/RAG/app/ingestion/vector_stores/qdrant_store.py)): Wraps `langchain_qdrant.QdrantVectorStore` keeping `Document.metadata` flat at the payload top level (`to_vector_payload()` / `to_qdrant_payload()`), registering `KEYWORD`, `INTEGER`, `BOOL`, and `TEXT` (BM25) payload indexes via `ensure_qdrant_payload_indexes`, and building `qdrant_models.Filter` via `build_qdrant_filter`.
+   - **Weaviate Backend (`WeaviateVectorStoreManager` & `TopLevelWeaviateVectorStore`)** ([weaviate_store.py](file:///c:/llm/RAG/app/ingestion/vector_stores/weaviate_store.py)): Wraps `langchain_weaviate.WeaviateVectorStore` with self-provided 768-dim HNSW vectors (`Configure.Vectors.self_provided`), typed Weaviate v4 `Property` definitions (`Tokenization.FIELD` for hard filters, `Tokenization.WORD` for BM25 full-text fields, `INT_ARRAY` with range filters for `page_numbers`), sanitized flat properties (`ProcessedChunk.to_weaviate_properties()` / `to_weaviate_object()`), `Filter.by_property` filtering (`build_weaviate_filter`), dense `near_vector` similarity search, and native `collection.query.bm25` lexical search.
+   - Table, image, and formula summaries go through `enrich_multimodal_element_summary` ([metadata_optimizer.py](file:///c:/llm/RAG/app/ingestion/metadata_optimizer.py)) so filtered queries also match multimodal elements across both Qdrant and Weaviate.
 3. **Full Three-Layer Persistence & Artifact Hydration in MySQL** ([processor.py](file:///c:/llm/RAG/app/ingestion/processor.py), [init_schema.sql](file:///c:/llm/RAG/scripts/init_schema.sql)):
-   - `ChunkMetadataRecord` (`rag_chunk_metadata`) persists Layer 1 (`summary`, `contextualized_text`, `headings_json`, `domain_terminology_json`, `prepended_metadata_header`), Layer 2 (`age_band`, `neurotypes_json`, `cognitive_domains_json`, `support_focus`, `audience`, `doc_type`, `category`, `is_deprecated`, `structured_metadata_text`), Layer 3 (`document_id`, `chunk_id`, `source_file`, `page_numbers_json`, `entities_json`, `evidence_source`, `section_path`, `prev_chunk_id`, `next_chunk_id`, `parent_chunk_id`, `related_chunk_ids_json`, `docling_refs_json`, `raw_text`), and `qdrant_point_id`.
+   - `ChunkMetadataRecord` (`rag_chunk_metadata`) persists Layer 1 (`summary`, `contextualized_text`, `headings_json`, `domain_terminology_json`, `prepended_metadata_header`), Layer 2 (`age_band`, `neurotypes_json`, `cognitive_domains_json`, `support_focus`, `audience`, `doc_type`, `category`, `is_deprecated`, `structured_metadata_text`), Layer 3 (`document_id`, `chunk_id`, `source_file`, `page_numbers_json`, `entities_json`, `evidence_source`, `section_path`, `prev_chunk_id`, `next_chunk_id`, `parent_chunk_id`, `related_chunk_ids_json`, `docling_refs_json`, `raw_text`), and `qdrant_point_id` (`uuid5(NAMESPACE_DNS, entry_id)`).
    - Intact Markdown tables, raw JSON rows, exact LaTeX formulas, and Gemini Vision image descriptions are stored in `rag_extracted_tables`, `rag_extracted_formulas`, and `rag_extracted_images`.
 
 ```mermaid
@@ -43,22 +43,21 @@ flowchart TD
         LOAD -->|"Document + Extra Metadata"| CHUNK["chunker.py\nHybridChunker + GeminiTokenEstimator"]
         CHUNK -->|"3-Layer Extraction"| OPT["metadata_optimizer.py\nGemini Flash-Lite / Heuristic Fallback"]
         OPT -->|"Layer 1: Headings + Terminology + Summary + Context"| PREP["_prepare_documents_step()\nLangChain Documents + UUID5 Point IDs"]
-        OPT -->|"Layer 2 (Filters) + Layer 3 (Evidence)"| STRUCT["to_qdrant_payload() (Zero Duplicates)"]
-        PREP -->|"add_documents() via GeminiMultimodalEmbeddings"| QVS["TopLevelQdrantVectorStore\n(langchain_qdrant.QdrantVectorStore)"]
+        OPT -->|"Layer 2 (Filters) + Layer 3 (Evidence)"| STRUCT["to_vector_payload() / to_weaviate_properties()"]
+        ENV[".env VECTOR_DB_PROVIDER\n'qdrant' | 'weaviate'"] --> FACTORY["create_vector_store_manager()\nBaseVectorStoreManager"]
+        PREP -->|"add_documents() via GeminiMultimodalEmbeddings"| FACTORY
     end
 
     subgraph Storage ["Dual-Store Persistence Layer"]
-        QVS -->|"768-dim Vectors + Flat Top-Level Payloads"| QDRANT[("Qdrant Vector DB\nCollection: dyxi_stag (or --collection)")]
-        STRUCT -->|"chunk_id <-> qdrant_point_id <-> document_id"| MYSQL[("MySQL / SQLite Fallback\nrag_chunk_metadata (L1+L2+L3) + Artifacts")]
+        FACTORY -->|"provider == 'qdrant'"| QVS["QdrantVectorStoreManager\nTopLevelQdrantVectorStore -> Qdrant (dyxi_stag)"]
+        FACTORY -->|"provider == 'weaviate'"| WVS["WeaviateVectorStoreManager\nTopLevelWeaviateVectorStore -> Weaviate (DyxiStag)"]
+        STRUCT -->|"chunk_id <-> UUID5 <-> document_id"| MYSQL[("MySQL / SQLite Fallback\nrag_chunk_metadata (L1+L2+L3) + Artifacts")]
     end
 
     subgraph QueryTime ["Query-Time Retrieval & Reranking"]
-        ROUTER["Future LLMQuery Router\nSplits Prompt -> filter + semantic_query"] --> QFILT["build_qdrant_filter()\nQdrant FieldCondition / Range / MatchAny"]
-        ROUTER -->|"Dense query"| QVS_SEARCH["TopLevelQdrantVectorStore.similarity_search_with_score()\n(GeminiMultimodalEmbeddings RETRIEVAL_QUERY)"]
-        ROUTER -->|"Lexical metadata query"| BM25["search_structured_metadata_bm25()\nQdrant TextQuery or MatchText Scroll + Okapi BM25"]
-        QFILT --> QVS_SEARCH
-        QFILT --> BM25
-        QVS_SEARCH -->|"chunk_id / table_id / formula_id / image_id"| HYDRATE["_hydrate_qdrant_hits() -> MySQL Lookup"]
+        ROUTER["Future LLMQuery Router\nSplits Prompt -> filter + semantic_query"] -->|"Dense query"| VS_SEARCH["manager.similarity_search()\n(Qdrant similarity_search_with_score / Weaviate near_vector)"]
+        ROUTER -->|"Lexical metadata query"| BM25["manager.bm25_search()\n(Qdrant TextQuery/MatchText / Weaviate bm25)"]
+        VS_SEARCH -->|"chunk_id / table_id / formula_id / image_id"| HYDRATE["_hydrate_vector_hits() -> MySQL Lookup"]
         BM25 --> HYDRATE
         MYSQL -->|"Pristine Tables, LaTeX, Vision, Layer 1+3 Chunks"| HYDRATE
         HYDRATE --> FUSION["build_augmented_llm_context()"]
@@ -282,13 +281,14 @@ erDiagram
 | | `--file <path>` | `-f` | `None` | Ingest a single file instead of scanning a directory |
 | | `--max-files <N>` | `-m` | `None` | Cap the number of files processed |
 | | `--non-recursive` | | `False` | Only scan top-level files in the target directory |
-| **Target Collection / Index / Database** | `--collection <name>` | `-c` | `QDRANT_COLLECTION` (`dyxi_stag`) | Target Qdrant vector collection / index |
+| **Target Collection / Index / Database** | `--vector-db <name>` | `--provider` | `VECTOR_DB_PROVIDER` (`qdrant`) | Vector database backend override (`qdrant` or `weaviate`) |
+| | `--collection <name>` | `-c` | `QDRANT_COLLECTION` / `WEAVIATE_COLLECTION` | Target Qdrant or Weaviate collection / index |
 | | `--database <name>` | `--db` | `MYSQL_DATABASE` (`rag_metadata`) | Target MySQL database name override |
 | | `--db-url <url>` | | `None` | Explicit SQLAlchemy URL override (`sqlite:///custom.db` or `mysql+pymysql://...`) |
-| | `--recreate-indexes` | | `False` | Ensure/rebuild all Qdrant payload indexes on `--collection` without deleting vectors |
-| **Wiping Operations** | `--wipe` | `-w` | `False` | Wipe target Qdrant collection + MySQL tables before ingesting (acts as wipe-only if no `--file`, `--data-dir`, `--sub-dir`, or `--max-files` is given) |
-| | `--wipe-only` | | `False` | Wipe both Qdrant collection and MySQL tables without ingesting |
-| | `--wipe-qdrant-only` | | `False` | Wipe and recreate **only** the target Qdrant collection (`--collection`) |
+| | `--recreate-indexes` | | `False` | Ensure/rebuild Qdrant payload indexes or Weaviate schema properties without deleting vectors |
+| **Wiping Operations** | `--wipe` | `-w` | `False` | Wipe target vector collection + MySQL tables before ingesting (acts as wipe-only if no source target is given) |
+| | `--wipe-only` | | `False` | Wipe both vector collection and MySQL tables without ingesting |
+| | `--wipe-vector-only` | `--wipe-qdrant-only`, `--wipe-weaviate-only` | `False` | Wipe and recreate **only** the target vector collection (`--collection`) |
 | | `--wipe-mysql-only` | | `False` | Wipe **only** the target MySQL/SQLite tables (`--database` / `--db-url`) |
 | **Models & Enrichment** | `--fallout` | | `False` | Use `jina-embeddings-v4` instead of `gemini-embedding-2` |
 | | `--no-tagging` | | `False` | Disable LLM chunk tagging (uses fast deterministic heuristics instead) |
@@ -494,10 +494,15 @@ print(context_bundle["llm_context_string"])
 
 | Group | Key | Default | Description |
 |---|---|---|---|
+| **Vector DB Selector** | `VECTOR_DB_PROVIDER` | `qdrant` | Active vector DB in `processor.py` (`qdrant` or `weaviate`) |
 | **Qdrant Vector DB** | `QDRANT_COLLECTION` | `dyxi_stag` | Default Qdrant collection / vector index |
 | | `QDRANT_CLUSTER_ENDPOINT` | *(Cloud URL)* | Managed Qdrant cluster endpoint |
 | | `QDRANT_LOCAL_PATH` | `./qdrant_storage` | Local persistent Qdrant fallback |
 | | `QDRANT_DISTANCE_METRIC` | `Cosine` | Vector similarity metric |
+| **Weaviate Vector DB** | `WEAVIATE_COLLECTION` | `DyxiStag` | Default Weaviate PascalCase collection |
+| | `WEAVIATE_URL`, `WEAVIATE_API_KEY` | *(env)* | Managed Weaviate Cloud / HTTPS endpoint & API key |
+| | `WEAVIATE_HTTP_HOST`, `WEAVIATE_HTTP_PORT`, `WEAVIATE_GRPC_PORT` | `localhost`, `8080`, `50051` | Local Docker / self-hosted Weaviate endpoints |
+| | `WEAVIATE_DISTANCE_METRIC` | `cosine` | Weaviate HNSW distance metric |
 | **MySQL / SQLite** | `MYSQL_HOST`, `MYSQL_PORT` | `localhost`, `3306` | MySQL host & port |
 | | `MYSQL_USER`, `MYSQL_PASSWORD`, `MYSQL_DATABASE` | `root`, *(env)*, `rag_metadata` | Default relational credentials & DB |
 | | `SQLITE_FALLBACK_URL` | `sqlite:///rag_nontextual_metadata.db` | Automatic fallback if MySQL is unreachable |

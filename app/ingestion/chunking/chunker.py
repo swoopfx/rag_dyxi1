@@ -34,9 +34,7 @@ Architecture & Scope:
 
 from __future__ import annotations
 
-import contextlib
 import io
-import os
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Union
 
@@ -61,57 +59,11 @@ from docling_core.types.io import DocumentStream
 # Project imports
 from app.config import settings
 from app.ingestion.loader.load import MultimodalDocument
-# Logfire Observability Setup
-try:
-    import logfire
-
-    _logfire_token = getattr(settings, "LOGFIRE_TOKEN", None) or os.getenv("LOGFIRE_TOKEN")
-    logfire.configure(
-        send_to_logfire="if-token-present",
-        token=_logfire_token,
-        service_name="rag-chunking-service",
-    )
-except Exception:
-    logfire = None
-
-
-class _NoopSpan:
-    """No-op span placeholder for when Logfire is unavailable."""
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        return False
-
-    def set_attribute(self, key: str, value: Any) -> None:
-        pass
-
-    def set_attributes(self, attributes: Dict[str, Any]) -> None:
-        pass
-
-    def record_exception(self, exception: BaseException) -> None:
-        pass
-
-
-_NOOP_SPAN = _NoopSpan()
-
-
-@contextlib.contextmanager
-def _logfire_span(name: str, **kwargs: Any):
-    """Context manager for Logfire distributed tracing and span telemetry."""
-    if logfire is not None:
-        try:
-            cm = logfire.span(name, **kwargs)
-        except Exception:
-            cm = None
-
-        if cm is not None:
-            with cm as span:
-                yield span
-            return
-
-    yield _NOOP_SPAN
+from app.ingestion.vector_stores.base import (
+    logfire_span as _logfire_span,
+    sanitize_weaviate_properties,
+    to_valid_uuid,
+)
 
 
 # ==============================================================================
@@ -353,7 +305,7 @@ class ChunkMetadata(BaseModel):
         }
 
     def to_layer2_dict(self) -> Dict[str, Any]:
-        """Layer 2 — Structured metadata fields used for hard filtering in Qdrant & MySQL."""
+        """Layer 2 — Structured metadata fields used for hard filtering in Qdrant, Weaviate & MySQL."""
         return {
             "age_band": self.age_band,
             "neurotypes": list(self.neurotypes),
@@ -521,17 +473,17 @@ class ProcessedChunk(BaseModel):
             metadata=metadata,
         )
 
-    def to_qdrant_payload(
+    def to_vector_payload(
         self,
         document_id: str,
         extra_payload: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Build deduplicated Qdrant vector payload containing Layer 2 filters, BM25 text, header, and Layer 3 evidence.
+        """Build deduplicated 3-layer vector payload (Layer 2 filters, BM25 text, header, Layer 3 evidence).
 
         Layer 1 (`summary`, `contextualized_text`, `headings`, `domain_terminology`) is
         embedded into the dense vector via `self.embedding_text` and persisted in MySQL, while
         `prepended_metadata_header` preserves the exact header string and `structured_metadata_text`
-        supports native Qdrant BM25 full-text ranking over structured metadata.
+        supports native Qdrant/Weaviate BM25 full-text ranking over structured metadata.
         """
         payload: Dict[str, Any] = {
             "content_type": "text",
@@ -550,6 +502,64 @@ class ProcessedChunk(BaseModel):
         if extra_payload:
             payload.update(extra_payload)
         return payload
+
+    def to_qdrant_payload(
+        self,
+        document_id: str,
+        extra_payload: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Build deduplicated Qdrant vector payload containing Layer 2 filters, BM25 text, header, and Layer 3 evidence."""
+        return self.to_vector_payload(document_id=document_id, extra_payload=extra_payload)
+
+    def to_weaviate_properties(
+        self,
+        document_id: str,
+        text_key: str = "page_content",
+        include_embedding_text: bool = True,
+        extra_properties: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Build sanitized, flat Weaviate v4 property dictionary matching the 3-layer schema.
+
+        Strips `None` values so typed Weaviate properties remain clean, normalizes iterables/datetimes,
+        and places `self.embedding_text` under `text_key` when `include_embedding_text=True`.
+        """
+        props = self.to_vector_payload(document_id=document_id, extra_payload=extra_properties)
+        if include_embedding_text and text_key:
+            props[text_key] = self.embedding_text
+        return sanitize_weaviate_properties(props)
+
+    def to_weaviate_payload(
+        self,
+        document_id: str,
+        text_key: str = "page_content",
+        include_embedding_text: bool = True,
+        extra_properties: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Alias for `to_weaviate_properties` for symmetric vector payload API naming."""
+        return self.to_weaviate_properties(
+            document_id=document_id,
+            text_key=text_key,
+            include_embedding_text=include_embedding_text,
+            extra_properties=extra_properties,
+        )
+
+    def to_weaviate_object(
+        self,
+        document_id: str,
+        text_key: str = "page_content",
+        extra_properties: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """Build a complete Weaviate batch object dict (`uuid`, `properties`, `text_to_embed`)."""
+        return {
+            "uuid": to_valid_uuid(self.chunk_id),
+            "properties": self.to_weaviate_properties(
+                document_id=document_id,
+                text_key=text_key,
+                include_embedding_text=True,
+                extra_properties=extra_properties,
+            ),
+            "text_to_embed": self.embedding_text,
+        }
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert chunk to a JSON-serializable dictionary."""
@@ -1238,6 +1248,24 @@ def chunk_text(
     idx = 0
     file_id = Path(source_file).name if source_file else "document"
 
+    def _make_text_chunk(chunk_idx: int, body: str, num_tokens: int, doc_items_count: int) -> ProcessedChunk:
+        return ProcessedChunk(
+            chunk_id=f"{file_id}#chunk_{chunk_idx:05d}",
+            index=chunk_idx,
+            text=body,
+            contextualized_text=body,
+            metadata=ChunkMetadata(
+                source_file=source_file or file_id,
+                page_numbers=[1],
+                headings=[],
+                captions=[],
+                num_tokens=num_tokens,
+                doc_items_count=doc_items_count,
+                is_contextualized=False,
+                extra=extra_metadata or {},
+            ),
+        )
+
     for para in paragraphs:
         p_str = para.strip()
         if not p_str:
@@ -1247,24 +1275,12 @@ def chunk_text(
         # Handle individual paragraph that exceeds max_tokens on its own
         if p_tokens > max_tokens:
             if current_paragraphs:
-                chunk_text_str = "\n\n".join(current_paragraphs)
-                chunk_id = f"{file_id}#chunk_{idx:05d}"
                 chunks.append(
-                    ProcessedChunk(
-                        chunk_id=chunk_id,
-                        index=idx,
-                        text=chunk_text_str,
-                        contextualized_text=chunk_text_str,
-                        metadata=ChunkMetadata(
-                            source_file=source_file or file_id,
-                            page_numbers=[1],
-                            headings=[],
-                            captions=[],
-                            num_tokens=current_tokens,
-                            doc_items_count=len(current_paragraphs),
-                            is_contextualized=False,
-                            extra=extra_metadata or {},
-                        ),
+                    _make_text_chunk(
+                        idx,
+                        "\n\n".join(current_paragraphs),
+                        current_tokens,
+                        len(current_paragraphs),
                     )
                 )
                 idx += 1
@@ -1278,24 +1294,8 @@ def chunk_text(
                 sub_words.append(w)
                 if estimator.count_tokens(" ".join(sub_words)) >= max_tokens:
                     sub_str = " ".join(sub_words)
-                    chunk_id = f"{file_id}#chunk_{idx:05d}"
                     chunks.append(
-                        ProcessedChunk(
-                            chunk_id=chunk_id,
-                            index=idx,
-                            text=sub_str,
-                            contextualized_text=sub_str,
-                            metadata=ChunkMetadata(
-                                source_file=source_file or file_id,
-                                page_numbers=[1],
-                                headings=[],
-                                captions=[],
-                                num_tokens=estimator.count_tokens(sub_str),
-                                doc_items_count=1,
-                                is_contextualized=False,
-                                extra=extra_metadata or {},
-                            ),
-                        )
+                        _make_text_chunk(idx, sub_str, estimator.count_tokens(sub_str), 1)
                     )
                     idx += 1
                     sub_words = []
@@ -1306,24 +1306,12 @@ def chunk_text(
             continue
 
         if current_tokens + p_tokens > max_tokens and current_paragraphs:
-            chunk_text_str = "\n\n".join(current_paragraphs)
-            chunk_id = f"{file_id}#chunk_{idx:05d}"
             chunks.append(
-                ProcessedChunk(
-                    chunk_id=chunk_id,
-                    index=idx,
-                    text=chunk_text_str,
-                    contextualized_text=chunk_text_str,
-                    metadata=ChunkMetadata(
-                        source_file=source_file or file_id,
-                        page_numbers=[1],
-                        headings=[],
-                        captions=[],
-                        num_tokens=current_tokens,
-                        doc_items_count=len(current_paragraphs),
-                        is_contextualized=False,
-                        extra=extra_metadata or {},
-                    ),
+                _make_text_chunk(
+                    idx,
+                    "\n\n".join(current_paragraphs),
+                    current_tokens,
+                    len(current_paragraphs),
                 )
             )
             idx += 1
@@ -1334,24 +1322,12 @@ def chunk_text(
             current_tokens += p_tokens
 
     if current_paragraphs:
-        chunk_text_str = "\n\n".join(current_paragraphs)
-        chunk_id = f"{file_id}#chunk_{idx:05d}"
         chunks.append(
-            ProcessedChunk(
-                chunk_id=chunk_id,
-                index=idx,
-                text=chunk_text_str,
-                contextualized_text=chunk_text_str,
-                metadata=ChunkMetadata(
-                    source_file=source_file or file_id,
-                    page_numbers=[1],
-                    headings=[],
-                    captions=[],
-                    num_tokens=current_tokens,
-                    doc_items_count=len(current_paragraphs),
-                    is_contextualized=False,
-                    extra=extra_metadata or {},
-                ),
+            _make_text_chunk(
+                idx,
+                "\n\n".join(current_paragraphs),
+                current_tokens,
+                len(current_paragraphs),
             )
         )
 

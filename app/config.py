@@ -25,13 +25,38 @@ class Settings:
     BACKEND_URL = os.getenv("BACKEND_URL")
     JUDGE_GROQ = os.getenv("JUDGE_GROQ")
 
-    # --- 2. Qdrant Vector DB Settings ---
+    # --- 2. Vector Database Selector & Settings ---
+    VECTOR_DB_PROVIDER = os.getenv("VECTOR_DB_PROVIDER", "qdrant").strip().lower() or "qdrant"
+    _INITIAL_VECTOR_DB_PROVIDER = VECTOR_DB_PROVIDER
+
+    def get_vector_db_provider(self) -> str:
+        """Resolve the active vector DB provider ('qdrant' or 'weaviate') from settings or env."""
+        if self.VECTOR_DB_PROVIDER != self._INITIAL_VECTOR_DB_PROVIDER:
+            raw = self.VECTOR_DB_PROVIDER
+        else:
+            raw = os.getenv("VECTOR_DB_PROVIDER", self.VECTOR_DB_PROVIDER)
+        return (str(raw or "qdrant").strip().lower() or "qdrant")
+
+    # --- 2a. Qdrant Vector DB Settings ---
     QDRANT_API_KEY = os.getenv("QDRANT_API_KEY")
     QDRANT_CLUSTER_ENDPOINT = os.getenv("QDRANT_CLUSTER_ENDPOINT")
     QDRANT_COLLECTION = os.getenv("QDRANT_COLLECTION", "dyxi_stag")
     QDRANT_LOCAL_PATH = os.getenv("QDRANT_LOCAL_PATH", "./qdrant_storage")
     QDRANT_TIMEOUT_SECONDS = float(os.getenv("QDRANT_TIMEOUT_SECONDS", "30.0"))
     QDRANT_DISTANCE_METRIC = os.getenv("QDRANT_DISTANCE_METRIC", "Cosine")
+
+    # --- 2b. Weaviate Vector DB Settings ---
+    WEAVIATE_URL = os.getenv("WEAVIATE_URL", "")
+    WEAVIATE_API_KEY = os.getenv("WEAVIATE_API_KEY", "")
+    WEAVIATE_COLLECTION = os.getenv("WEAVIATE_COLLECTION", "DyxiStag")
+    WEAVIATE_HTTP_HOST = os.getenv("WEAVIATE_HTTP_HOST", "localhost")
+    WEAVIATE_HTTP_PORT = int(os.getenv("WEAVIATE_HTTP_PORT", "8080"))
+    WEAVIATE_HTTP_SECURE = os.getenv("WEAVIATE_HTTP_SECURE", "false").lower() in ("true", "1", "yes")
+    WEAVIATE_GRPC_HOST = os.getenv("WEAVIATE_GRPC_HOST", "localhost")
+    WEAVIATE_GRPC_PORT = int(os.getenv("WEAVIATE_GRPC_PORT", "50051"))
+    WEAVIATE_GRPC_SECURE = os.getenv("WEAVIATE_GRPC_SECURE", "false").lower() in ("true", "1", "yes")
+    WEAVIATE_TIMEOUT_SECONDS = float(os.getenv("WEAVIATE_TIMEOUT_SECONDS", "30.0"))
+    WEAVIATE_DISTANCE_METRIC = os.getenv("WEAVIATE_DISTANCE_METRIC", "cosine")
 
     # --- 3. MySQL Relational DB Settings ---
     MYSQL_HOST = os.getenv("MYSQL_HOST", "localhost")

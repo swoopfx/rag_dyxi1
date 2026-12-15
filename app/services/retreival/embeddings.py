@@ -469,7 +469,7 @@ def normalize_vector(vector: Sequence[float]) -> List[float]:
         When embedding vectors are normalized to unit length, cosine similarity
         simplifies mathematically to the inner product (dot product):
         cos(u, v) = (u . v) / (||u|| * ||v||) = u . v.
-        Vector databases (Chroma, FAISS, PGVector, Qdrant) execute dot-product
+        Vector databases (Chroma, FAISS, PGVector, Qdrant, Weaviate) execute dot-product
         SIMD operations significantly faster than full cosine distance calculations,
         yielding higher search throughput without sacrificing retrieval accuracy.
     """
@@ -2037,7 +2037,7 @@ class GeminiMultimodalEmbeddings(Embeddings):
         transparent automatic failover to the fallout model.
 
     Why:
-        Allows direct drop-in integration with any LangChain vector store (e.g. Qdrant, Chroma, PGVector),
+        Allows direct drop-in integration with any LangChain vector store (e.g. Qdrant, Weaviate, Chroma, PGVector),
         LCEL chains, retrievers, and agentic workflows while maintaining resilient fallback handling.
     """
 

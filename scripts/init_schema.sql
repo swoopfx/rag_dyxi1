@@ -108,7 +108,7 @@ CREATE TABLE IF NOT EXISTS `rag_extracted_formulas` (
 -- ------------------------------------------------------------------------------
 -- Table 5: rag_chunk_metadata
 -- 3-layer chunk data (Semantic embedding, Structured metadata, Traceability & evidence)
--- linked bidirectionally to Qdrant points
+-- linked bidirectionally to Qdrant / Weaviate vector points/objects
 -- ------------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS `rag_chunk_metadata` (
     `id` INT AUTO_INCREMENT PRIMARY KEY,

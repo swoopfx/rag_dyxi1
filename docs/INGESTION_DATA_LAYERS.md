@@ -8,18 +8,18 @@ This document defines the three-layer ingestion data model for the **Neurodiverg
 
 1. **Zero Field Duplication**: A piece of information lives in its designated layer and storage representation rather than being duplicated across overlapping alias keys (such as singular vs. plural variants or `text` vs. `raw_text`).
 2. **Router-Aligned Semantic Separation**: Dense embeddings encode **Layer 1** (`summary`, `contextualized_text`, `headings`, `domain_terminology`) without embedding filter tags or file identifiers, so when an LLM query router strips structured constraints into **Layer 2** filters, vector similarity stays pure.
-3. **Hard-Filterable Structured Payload**: Qdrant stores `content_type` + **Layer 2** + **Layer 3** directly on each point payload and indexes filterable fields for low-latency `FieldCondition` filtering.
-4. **Full Relational Persistence**: MySQL (`rag_chunk_metadata`) persists **Layer 1**, **Layer 2**, and **Layer 3** alongside `qdrant_point_id` (`uuid5(NAMESPACE_DNS, chunk_id)`) so retrieval can always hydrate `summary`, `contextualized_text`, `headings`, and `domain_terminology` or intact multimodal artifacts by ID.
+3. **Hard-Filterable Structured Payload / Properties**: Both Qdrant (`QdrantVectorStoreManager`) and Weaviate (`WeaviateVectorStoreManager`) store `content_type` + **Layer 2** + **Layer 3** flat on each vector record and index filterable fields for low-latency hard filtering (`FieldCondition` in Qdrant; `Filter.by_property` in Weaviate).
+4. **Full Relational Persistence**: MySQL (`rag_chunk_metadata`) persists **Layer 1**, **Layer 2**, and **Layer 3** alongside `qdrant_point_id` (`uuid5(NAMESPACE_DNS, chunk_id)`) so retrieval can always hydrate `summary`, `contextualized_text`, `headings`, and `domain_terminology` or intact multimodal artifacts by ID regardless of whether `VECTOR_DB_PROVIDER` is `"qdrant"` or `"weaviate"`.
 
 ---
 
 ## Layer Summary & Storage Mapping
 
-| Layer | Purpose | Fields | Embedded in Vector | Qdrant Payload | MySQL (`rag_chunk_metadata`) |
+| Layer | Purpose | Fields | Embedded in Vector | Qdrant Payload / Weaviate Properties | MySQL (`rag_chunk_metadata`) |
 |---|---|---|---|---|---|
-| **Layer 1 — Semantic embedding** | Vector similarity & conceptual recall | `summary`, `contextualized_text`, `headings`, `domain_terminology`, `prepended_metadata_header` | Yes (`format_prepended_chunk_text`) | `summary` and `prepended_metadata_header` (both BM25 `TEXT` indexed; `headings`/`domain_terminology`/`contextualized_text` omitted from payload) | Yes (`summary`, `contextualized_text`, `headings_json`, `domain_terminology_json`, `prepended_metadata_header`) |
-| **Layer 2 — Structured metadata** | Hard filtering & BM25 lexical search | `age_band`, `neurotypes`, `cognitive_domains`, `support_focus`, `audience`, `doc_type`, `category`, `is_deprecated`, `structured_metadata_text` | No | Yes (top-level `KEYWORD`/`BOOL` indexes + `structured_metadata_text` BM25 `TEXT` index) | Yes (`age_band`, `neurotypes_json`, `cognitive_domains_json`, `support_focus`, `audience`, `doc_type`, `category`, `is_deprecated`, `structured_metadata_text` with `FULLTEXT`) |
-| **Layer 3 — Traceability and evidence** | Citation, verification, artifact lookup & Docling chunk relationships | `document_id`, `chunk_id` *(or `table_id` / `image_id` / `formula_id`)*, `source_file`, `page_numbers`, `entities`, `evidence_source`, `section_path`, `prev_chunk_id`, `next_chunk_id`, `parent_chunk_id`, `related_chunk_ids`, `docling_self_refs`, `docling_parent_refs`, `docling_child_refs`, `docling_labels`, `raw_text` | No | Yes (`entities`, `evidence_source`, `source_file`, `page_numbers`, `section_path`, `prev_chunk_id`, `next_chunk_id`, `parent_chunk_id`, `related_chunk_ids`, `docling_self_refs`, `docling_parent_refs`, `docling_labels` indexed; `raw_text` unindexed payload) | Yes (`document_id`, `chunk_id`, `qdrant_point_id`, `source_file`, `page_numbers_json`, `entities_json`, `evidence_source`, `section_path`, `prev_chunk_id`, `next_chunk_id`, `parent_chunk_id`, `related_chunk_ids_json`, `docling_refs_json`, `raw_text`) |
+| **Layer 1 — Semantic embedding** | Vector similarity & conceptual recall | `summary`, `contextualized_text`, `headings`, `domain_terminology`, `prepended_metadata_header` | Yes (`format_prepended_chunk_text`) | `summary` and `prepended_metadata_header` (both BM25 `TEXT` / `Tokenization.WORD` indexed; `headings`/`domain_terminology`/`contextualized_text` omitted from payload) | Yes (`summary`, `contextualized_text`, `headings_json`, `domain_terminology_json`, `prepended_metadata_header`) |
+| **Layer 2 — Structured metadata** | Hard filtering & BM25 lexical search | `age_band`, `neurotypes`, `cognitive_domains`, `support_focus`, `audience`, `doc_type`, `category`, `is_deprecated`, `structured_metadata_text` | No | Yes (Qdrant `KEYWORD`/`BOOL` + BM25 `TEXT`; Weaviate `Tokenization.FIELD` + `Tokenization.WORD` BM25 on `structured_metadata_text`) | Yes (`age_band`, `neurotypes_json`, `cognitive_domains_json`, `support_focus`, `audience`, `doc_type`, `category`, `is_deprecated`, `structured_metadata_text` with `FULLTEXT`) |
+| **Layer 3 — Traceability and evidence** | Citation, verification, artifact lookup & Docling chunk relationships | `document_id`, `chunk_id` *(or `table_id` / `image_id` / `formula_id`)*, `source_file`, `page_numbers`, `entities`, `evidence_source`, `section_path`, `prev_chunk_id`, `next_chunk_id`, `parent_chunk_id`, `related_chunk_ids`, `docling_self_refs`, `docling_parent_refs`, `docling_child_refs`, `docling_labels`, `raw_text` | No | Yes (`entities`, `evidence_source`, `source_file`, `page_numbers`, `section_path`, `prev_chunk_id`, `next_chunk_id`, `parent_chunk_id`, `related_chunk_ids`, `docling_self_refs`, `docling_parent_refs`, `docling_labels` indexed; `raw_text` unindexed payload/property) | Yes (`document_id`, `chunk_id`, `qdrant_point_id`, `source_file`, `page_numbers_json`, `entities_json`, `evidence_source`, `section_path`, `prev_chunk_id`, `next_chunk_id`, `parent_chunk_id`, `related_chunk_ids_json`, `docling_refs_json`, `raw_text`) |
 
 > **Point Metadata Discriminator**: Qdrant payloads also include `content_type` (`"text"`, `"table_summary"`, `"image_summary"`, or `"formula_summary"`) so mixed text and multimodal hits within a unified collection dispatch cleanly.
 
@@ -63,7 +63,7 @@ Layer 2 fields are normalized by `ChunkMetadataTags.normalize()`, stored flat at
 | `is_deprecated` | `bool` | `BOOL` | `is_deprecated` (`TINYINT(1)`) | `True` when content summarizes outdated, superseded, or debunked practices (e.g., `"Refrigerator Mother Theory"`), enabling `exclude_deprecated=True` filtering. |
 | `structured_metadata_text` | `str` | `TEXT` (`scoring=bm25`) | `structured_metadata_text` (`TEXT` + `FULLTEXT`) | Canonical, deduplicated BM25 lexical string built by `build_structured_metadata_text()` from `neurotypes`, `cognitive_domains`, `age_band`, `support_focus`, `audience`, `doc_type`, `category`, `entities`, `evidence_source`, `domain_terminology`, and `headings` (without noisy label boilerplate). |
 
-> **Filter Alias Support at Query Time**: `build_qdrant_filter()` and `MySQLMetadataManager.query_chunks_by_metadata()` accept singular convenience keys (`neurotype`, `cognitive_domain`, `entity`) and automatically translate them to the canonical plural Layer 2/3 keys (`neurotypes`, `cognitive_domains`, `entities`) so downstream `LLMQuery` routers remain flexible without duplicating storage fields.
+> **Filter Alias Support at Query Time**: `build_qdrant_filter()`, `build_weaviate_filter()`, and `MySQLMetadataManager.query_chunks_by_metadata()` accept singular convenience keys (`neurotype`, `cognitive_domain`, `entity`) and automatically translate them to the canonical plural Layer 2/3 keys (`neurotypes`, `cognitive_domains`, `entities`) so downstream `LLMQuery` routers remain flexible without duplicating storage fields.
 
 ---
 
@@ -110,7 +110,7 @@ To keep payloads compact and eliminate synchronization bugs, the following legac
 
 ## BM25 Structured Metadata Search Support
 
-Because `ensure_qdrant_payload_indexes()` (called automatically by `ensure_qdrant_collection()` / `create_qdrant_vector_store()`) indexes `structured_metadata_text` and `prepended_metadata_header` as Qdrant full-text `TEXT` fields (using `TextScoringParams(type=TextScoringType.BM25)` when `qdrant-client >= 1.16` or `TextIndexType.TEXT` on `qdrant-client 1.15.x`) — while leaving the collection's 768-dim dense vector configuration untouched — you can query structured metadata using BM25 ranking right away via `search_structured_metadata_bm25()` (which uses native `TextQuery` on `>= 1.16` and `MatchText` scroll + Okapi BM25 ranking on `1.15.x`):
+Because `QdrantVectorStoreManager` (`ensure_qdrant_payload_indexes`) and `WeaviateVectorStoreManager` (`ensure_weaviate_collection`) both index `structured_metadata_text` and `prepended_metadata_header` as full-text BM25 fields — while leaving the 768-dim dense vector configuration untouched — you can query structured metadata using BM25 ranking on either backend via `search_structured_metadata_bm25()` (using native Qdrant `TextQuery` / `MatchText` scroll Okapi BM25, or native Weaviate `collection.query.bm25`):
 
 ```python
 from app.ingestion.processor import search_structured_metadata_bm25
@@ -149,6 +149,9 @@ print(layered["layer_3_traceability"])  # document_id, chunk_id, source_file, pa
 # 2. Text actually passed to the embedding model (Layer 1 only)
 print(chunk.embedding_text)
 
-# 3. Payload stored in Qdrant (content_type + Layer 2 + Layer 3, zero duplicates)
+# 3. Backend-agnostic flat 3-layer payload (Qdrant) & sanitized Weaviate properties/object
+print(chunk.to_vector_payload(document_id=document_id))
+print(chunk.to_weaviate_properties(document_id=document_id))
+print(chunk.to_weaviate_object(document_id=document_id))
 print(chunk.to_qdrant_payload(document_id=document_id))
 ```

@@ -4,7 +4,7 @@ Three-Layer Ingestion Architecture:
 - Layer 1 — Semantic Embedding (used for vector similarity):
   * `headings`, `domain_terminology`, `summary`, and `contextualized_text` are formatted
     into `embedding_text` prior to vectorization.
-- Layer 2 — Structured Metadata (used for hard filtering in Qdrant & MySQL):
+- Layer 2 — Structured Metadata (used for hard filtering in Qdrant, Weaviate & MySQL):
   * `age_band`, `neurotypes`, `cognitive_domains`, `support_focus`, `audience`,
     `doc_type`, `category`, `is_deprecated`.
 - Layer 3 — Traceability and Evidence (used for verification):
@@ -14,7 +14,6 @@ Three-Layer Ingestion Architecture:
 
 from __future__ import annotations
 
-import contextlib
 import os
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -36,59 +35,8 @@ except ImportError:
     genai = None  # type: ignore
     types = None  # type: ignore
 
+from app import observe_block as _logfire_span
 from app.config import settings
-
-# Logfire Observability Setup
-try:
-    import logfire
-
-    _logfire_token = getattr(settings, "LOGFIRE_TOKEN", None) or os.getenv("LOGFIRE_TOKEN")
-    logfire.configure(
-        send_to_logfire="if-token-present",
-        token=_logfire_token,
-        service_name="rag-metadata-optimizer",
-    )
-except Exception:
-    logfire = None
-
-
-class _NoopSpan:
-    """No-op span placeholder for when Logfire is unavailable."""
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        return False
-
-    def set_attribute(self, key: str, value: Any) -> None:
-        pass
-
-    def set_attributes(self, attributes: Dict[str, Any]) -> None:
-        pass
-
-    def record_exception(self, exception: BaseException) -> None:
-        pass
-
-
-_NOOP_SPAN = _NoopSpan()
-
-
-@contextlib.contextmanager
-def _logfire_span(name: str, **kwargs: Any):
-    """Context manager for Logfire distributed tracing and span telemetry."""
-    if logfire is not None:
-        try:
-            cm = logfire.span(name, **kwargs)
-        except Exception:
-            cm = None
-
-        if cm is not None:
-            with cm as span:
-                yield span
-            return
-
-    yield _NOOP_SPAN
 
 
 # ==============================================================================
