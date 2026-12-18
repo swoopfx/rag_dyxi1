@@ -23,6 +23,7 @@ class Settings:
     JINA_API_KEY = os.getenv("JINA_API_KEY") or os.getenv("JINA_AI_API_TOKEN")
     COHERE_API_KEY = os.getenv("COHERE_API_KEY")
     BACKEND_URL = os.getenv("BACKEND_URL")
+    USER_PROFILE_ENDPOINT = os.getenv("USER_PROFILE_ENDPOINT", "/users/{user_id}/profile")
     JUDGE_GROQ = os.getenv("JUDGE_GROQ")
 
     # --- 2. Vector Database Selector & Settings ---
@@ -142,6 +143,39 @@ class Settings:
         port = self.MYSQL_PORT or 3306
         db = database_name or self.MYSQL_DATABASE or "rag_metadata"
         return f"mysql+pymysql://{user}{password}@{host}:{port}/{db}?charset=utf8mb4"
+
+    def get_user_profile_url(
+        self,
+        user_id: Optional[str] = None,
+        *,
+        backend_url: Optional[str] = None,
+        endpoint: Optional[str] = None,
+    ) -> Optional[str]:
+        """Resolve the full user profile endpoint URL from settings or explicit overrides.
+
+        What: Formats `{user_id}` into `USER_PROFILE_ENDPOINT` (defaulting empty
+            `user_id` to `'me'`) and joins relative paths with `BACKEND_URL`.
+        Who: Called by `EntryPoint._resolve_profile_url` (and ultimately the
+            `retrieve_user_profile` LangGraph node) when fetching user profiles.
+        """
+        clean_uid = (user_id or "").strip() or "me"
+        raw_endpoint = (endpoint if endpoint is not None else self.USER_PROFILE_ENDPOINT) or ""
+        raw_endpoint = raw_endpoint.strip()
+        if not raw_endpoint:
+            return None
+
+        formatted_endpoint = (
+            raw_endpoint.format(user_id=clean_uid)
+            if "{user_id}" in raw_endpoint
+            else raw_endpoint
+        )
+        if formatted_endpoint.startswith(("http://", "https://")):
+            return formatted_endpoint
+
+        base = backend_url if backend_url is not None else self.BACKEND_URL
+        if not base or not str(base).strip():
+            return None
+        return f"{str(base).strip().rstrip('/')}/{formatted_endpoint.lstrip('/')}"
 
 
 settings = Settings()

@@ -32,6 +32,9 @@ def test_default_prompt_config_separates_system_and_user_prompts():
         "summarization_system",
         "metadata_extraction_system",
         "structured_answer_system",
+        "query_formulation_system",
+        "context_entity_extraction_system",
+        "query_decomposition_system",
     }
     expected_user = {
         "entry_router",
@@ -43,6 +46,9 @@ def test_default_prompt_config_separates_system_and_user_prompts():
         "summarization",
         "metadata_extraction",
         "structured_answer",
+        "query_formulation",
+        "context_entity_extraction",
+        "query_decomposition",
     }
 
     assert expected_system.issubset(set(prompt_config.system_names))

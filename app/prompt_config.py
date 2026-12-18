@@ -410,6 +410,45 @@ def _build_default_system_prompts() -> Dict[str, PromptTemplate]:
                 "Do not include markdown code fences, commentary, or fields outside the class structure."
             ),
         ),
+        PromptTemplate(
+            name="query_formulation_system",
+            role="system",
+            description="System instruction for standalone query formulation in EntryPoint.",
+            template=(
+                "You are a query-formulation specialist for a neurodivergent education and "
+                "developmental neuroscience RAG system.\n"
+                "Rewrite the cleaned user query into a clear, concise, standalone retrieval query.\n"
+                "Resolve pronouns using conversation history when present, preserve exact clinical, "
+                "developmental, and pedagogical terminology, and never answer the question.\n"
+                "Return valid JSON only."
+            ),
+        ),
+        PromptTemplate(
+            name="context_entity_extraction_system",
+            role="system",
+            description="System instruction for structured context entity extraction in EntryPoint.",
+            template=(
+                "You are a precision context-entity extractor for a three-layer neurodivergent "
+                "education and developmental neuroscience RAG store.\n"
+                "Extract explicit metadata constraints (age_band, neurotypes, cognitive_domains, "
+                "support_focus, audience, doc_type, category), Layer 3 named entities and evidence "
+                "sources, domain terminology, and situational constraints from the query.\n"
+                "Never invent filter values that are not stated or strongly implied by the query. "
+                "Return valid JSON only."
+            ),
+        ),
+        PromptTemplate(
+            name="query_decomposition_system",
+            role="system",
+            description="System instruction for decomposing one query into unique atomic queries.",
+            template=(
+                "You are a query-decomposition engine for multi-step RAG retrieval.\n"
+                "Break a single formulated query into the minimal set of unique, self-contained, "
+                "non-overlapping sub-queries needed to retrieve all relevant evidence.\n"
+                "If the query is already focused on a single intent, return it unchanged as a "
+                "one-item list. Return valid JSON only."
+            ),
+        ),
     ]
     return {entry.name: entry for entry in entries}
 
@@ -553,6 +592,42 @@ def _build_default_user_prompts() -> Dict[str, PromptTemplate]:
                 "\"\"\"\n{context}\n\"\"\"\n\n"
                 "Query:\n{query}\n\n"
                 "Structured JSON Answer:"
+            ),
+        ),
+        PromptTemplate(
+            name="query_formulation",
+            role="user",
+            description="User prompt for standalone query formulation in EntryPoint.",
+            defaults={
+                "conversation_history": "(none)",
+                "active_evaluations": "(none)",
+            },
+            template=(
+                "Clean and formulate the user query below into a standalone retrieval query.\n\n"
+                "Conversation History:\n{conversation_history}\n\n"
+                "User Active Evaluations:\n{active_evaluations}\n\n"
+                "Cleaned Query:\n{query}"
+            ),
+        ),
+        PromptTemplate(
+            name="context_entity_extraction",
+            role="user",
+            description="User prompt for extracting context entities from the formulated query.",
+            template=(
+                "Extract all structured context entities and constraints from the query below.\n"
+                "Normalize age_band when possible (e.g. '2-4', '2-6', '4-8', '6-12', '12-18').\n\n"
+                "Formulated Query:\n{query}"
+            ),
+        ),
+        PromptTemplate(
+            name="query_decomposition",
+            role="user",
+            description="User prompt for breaking one formulated query into unique sub-queries.",
+            template=(
+                "Break the single formulated query below into unique, atomic sub-queries.\n"
+                "Preserve shared context (such as child age, neurotype, or setting) inside each "
+                "sub-query so every sub-query is independently retrievable.\n\n"
+                "Formulated Query:\n{query}"
             ),
         ),
     ]
