@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import datetime
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import AbstractSet, Any, Dict, List, Optional, Sequence, Tuple
 import uuid
 
 from langchain_core.documents import Document
@@ -44,6 +44,69 @@ ARRAY_METADATA_KEYS = frozenset({
     "docling_labels",
 })
 
+# Unindexed raw/binary payload fields present in the canonical 46-field schema
+# (stored on both Qdrant payloads and Weaviate properties with indexing disabled).
+UNINDEXED_VECTOR_PAYLOAD_FIELDS = frozenset({
+    "raw_text",
+    "base64_uri",
+})
+
+# Canonical 46-field flat 3-layer vector payload / property contract shared 1-to-1
+# across Qdrant (`DEFAULT_QDRANT_PAYLOAD_INDEXES` + `UNINDEXED_VECTOR_PAYLOAD_FIELDS`)
+# and Weaviate (`DEFAULT_WEAVIATE_PROPERTIES`).
+CANONICAL_VECTOR_PAYLOAD_FIELDS = frozenset({
+    # Layer 1 — Primary embedded text, summaries & provenance header
+    "page_content",
+    "content_type",
+    "summary",
+    "table_summary",
+    "image_summary",
+    "prepended_metadata_header",
+    # Layer 2 — Structured metadata (hard filtering & BM25 lexical search)
+    "structured_metadata_text",
+    "age_band",
+    "neurotypes",
+    "cognitive_domains",
+    "support_focus",
+    "audience",
+    "doc_type",
+    "category",
+    "is_deprecated",
+    # Layer 3 — Traceability, evidence & Docling chunk relationships
+    "document_id",
+    "chunk_id",
+    "table_id",
+    "image_id",
+    "formula_id",
+    "source_file",
+    "source_folder",
+    "page_numbers",
+    "entities",
+    "evidence_source",
+    "section_path",
+    "prev_chunk_id",
+    "next_chunk_id",
+    "parent_chunk_id",
+    "related_chunk_ids",
+    "docling_self_refs",
+    "docling_parent_refs",
+    "docling_child_refs",
+    "docling_labels",
+    "raw_text",
+    # Multimodal artifact & ingestion provenance fields
+    "caption",
+    "num_rows",
+    "num_cols",
+    "description",
+    "label",
+    "saved_path",
+    "base64_uri",
+    "latex",
+    "context",
+    "model_used",
+    "timestamp",
+})
+
 
 def combine_filter_params(
     metadata_filters: Optional[Dict[str, Any]] = None,
@@ -69,8 +132,8 @@ def combine_filter_params(
     return normalized
 
 
-def sanitize_weaviate_value(val: Any) -> Any:
-    """Convert Python values (datetimes, tuples, sets) into Weaviate-compatible property values."""
+def sanitize_vector_value(val: Any) -> Any:
+    """Convert Python values (datetimes, tuples, sets) into Qdrant/Weaviate-compatible values."""
     if isinstance(val, datetime.datetime):
         return val.isoformat()
     if isinstance(val, (tuple, set)):
@@ -78,14 +141,59 @@ def sanitize_weaviate_value(val: Any) -> Any:
     return val
 
 
-def sanitize_weaviate_properties(props: Dict[str, Any]) -> Dict[str, Any]:
-    """Strip None values and normalize iterables/datetimes for typed Weaviate properties."""
+def sanitize_vector_payload(
+    props: Dict[str, Any],
+    *,
+    drop_none: bool = True,
+    allowed_keys: Optional[AbstractSet[str]] = None,
+) -> Dict[str, Any]:
+    """Normalize flat vector payloads consistently across Qdrant and Weaviate.
+
+    Strips `None` values by default so Qdrant payloads and typed Weaviate properties
+    stay 1-to-1 aligned without null noise, normalizes iterables/datetimes, and
+    optionally restricts keys to `allowed_keys` (e.g. `CANONICAL_VECTOR_PAYLOAD_FIELDS`).
+    """
     cleaned: Dict[str, Any] = {}
     for k, v in props.items():
-        if v is None:
+        if allowed_keys is not None and k not in allowed_keys:
             continue
-        cleaned[k] = sanitize_weaviate_value(v)
+        if drop_none and v is None:
+            continue
+        cleaned[k] = sanitize_vector_value(v)
     return cleaned
+
+
+def build_canonical_vector_payload(
+    metadata: Optional[Dict[str, Any]],
+    *,
+    content_text: Optional[str] = None,
+    content_key: str = "page_content",
+    drop_none: bool = True,
+    strict_schema: bool = False,
+) -> Dict[str, Any]:
+    """Construct a sanitized flat top-level vector payload shared by Qdrant and Weaviate."""
+    allowed = CANONICAL_VECTOR_PAYLOAD_FIELDS if strict_schema else None
+    payload = sanitize_vector_payload(
+        dict(metadata or {}),
+        drop_none=drop_none,
+        allowed_keys=allowed,
+    )
+    if content_key:
+        if content_text is not None:
+            payload[content_key] = content_text
+        elif content_key in payload and payload[content_key] is None and drop_none:
+            payload.pop(content_key, None)
+    return payload
+
+
+def sanitize_weaviate_value(val: Any) -> Any:
+    """Convert Python values (datetimes, tuples, sets) into Weaviate-compatible property values."""
+    return sanitize_vector_value(val)
+
+
+def sanitize_weaviate_properties(props: Dict[str, Any]) -> Dict[str, Any]:
+    """Strip None values and normalize iterables/datetimes for typed Weaviate properties."""
+    return sanitize_vector_payload(props, drop_none=True)
 
 
 def to_valid_uuid(raw_id: Any) -> str:

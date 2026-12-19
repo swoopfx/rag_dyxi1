@@ -23,6 +23,7 @@ from app.config import settings
 from app.ingestion.vector_stores.base import (
     BM25Hit,
     BaseVectorStoreManager,
+    build_canonical_vector_payload,
     combine_filter_params,
     logfire_span,
     resolve_embeddings_adapter,
@@ -52,9 +53,13 @@ def _build_text_index_params() -> qdrant_models.TextIndexParams:
 
 
 DEFAULT_QDRANT_PAYLOAD_INDEXES: Dict[str, Any] = {
+    # Primary embedded content property (Layer 1 formatted text)
+    "page_content": _build_text_index_params(),
     "content_type": qdrant_models.PayloadSchemaType.KEYWORD,
     # Layer 1 provenance & Layer 2 full-text indexes
     "summary": _build_text_index_params(),
+    "table_summary": _build_text_index_params(),
+    "image_summary": _build_text_index_params(),
     "structured_metadata_text": _build_text_index_params(),
     "prepended_metadata_header": _build_text_index_params(),
     # Layer 2 — Structured metadata (hard filtering)
@@ -73,6 +78,7 @@ DEFAULT_QDRANT_PAYLOAD_INDEXES: Dict[str, Any] = {
     "image_id": qdrant_models.PayloadSchemaType.KEYWORD,
     "formula_id": qdrant_models.PayloadSchemaType.KEYWORD,
     "source_file": qdrant_models.PayloadSchemaType.KEYWORD,
+    "source_folder": qdrant_models.PayloadSchemaType.KEYWORD,
     "page_numbers": qdrant_models.PayloadSchemaType.INTEGER,
     "entities": qdrant_models.PayloadSchemaType.KEYWORD,
     "evidence_source": qdrant_models.PayloadSchemaType.KEYWORD,
@@ -83,7 +89,19 @@ DEFAULT_QDRANT_PAYLOAD_INDEXES: Dict[str, Any] = {
     "related_chunk_ids": qdrant_models.PayloadSchemaType.KEYWORD,
     "docling_self_refs": qdrant_models.PayloadSchemaType.KEYWORD,
     "docling_parent_refs": qdrant_models.PayloadSchemaType.KEYWORD,
+    "docling_child_refs": qdrant_models.PayloadSchemaType.KEYWORD,
     "docling_labels": qdrant_models.PayloadSchemaType.KEYWORD,
+    # Multimodal artifact & ingestion provenance fields (exact parity with Weaviate schema)
+    "caption": _build_text_index_params(),
+    "num_rows": qdrant_models.PayloadSchemaType.INTEGER,
+    "num_cols": qdrant_models.PayloadSchemaType.INTEGER,
+    "description": _build_text_index_params(),
+    "label": qdrant_models.PayloadSchemaType.KEYWORD,
+    "saved_path": qdrant_models.PayloadSchemaType.KEYWORD,
+    "latex": _build_text_index_params(),
+    "context": _build_text_index_params(),
+    "model_used": qdrant_models.PayloadSchemaType.KEYWORD,
+    "timestamp": qdrant_models.PayloadSchemaType.KEYWORD,
 }
 
 
@@ -91,7 +109,9 @@ class TopLevelQdrantVectorStore(QdrantVectorStore):
     """LangChain QdrantVectorStore keeping metadata fields at the Qdrant payload top level.
 
     Preserves compatibility with existing Qdrant collections, top-level payload indexes,
-    BM25 full-text indexes, and `build_qdrant_filter` field paths.
+    BM25 full-text indexes, and `build_qdrant_filter` field paths while maintaining
+    1-to-1 payload parity with `TopLevelWeaviateVectorStore` (sanitizing `None` values,
+    setting authoritative `content_payload_key`, and popping it from returned `metadata`).
     """
 
     @staticmethod
@@ -108,9 +128,13 @@ class TopLevelQdrantVectorStore(QdrantVectorStore):
                     "At least one of the texts is None. Please remove it before "
                     "calling .from_texts or .add_texts."
                 )
-            payload = dict(metadatas[i]) if metadatas is not None else {}
-            if content_payload_key:
-                payload.setdefault(content_payload_key, text)
+            raw_meta = metadatas[i] if (metadatas is not None and i < len(metadatas)) else None
+            payload = build_canonical_vector_payload(
+                raw_meta,
+                content_text=text,
+                content_key=content_payload_key,
+                drop_none=True,
+            )
             payloads.append(payload)
         return payloads
 
@@ -124,15 +148,25 @@ class TopLevelQdrantVectorStore(QdrantVectorStore):
     ) -> Document:
         raw_payload = dict(scored_point.payload or {})
         nested = raw_payload.get(metadata_payload_key)
-        metadata = dict(nested) if isinstance(nested, dict) else raw_payload
+        if isinstance(nested, dict):
+            metadata = dict(nested)
+            page_content = (
+                raw_payload.get(content_payload_key)
+                or metadata.get("raw_text")
+                or metadata.get("summary")
+                or ""
+            )
+        else:
+            metadata = dict(raw_payload)
+            content_val = metadata.pop(content_payload_key, None) if content_payload_key else None
+            page_content = (
+                content_val
+                or metadata.get("raw_text")
+                or metadata.get("summary")
+                or ""
+            )
         metadata["_id"] = scored_point.id
         metadata["_collection_name"] = collection_name
-        page_content = (
-            raw_payload.get(content_payload_key)
-            or raw_payload.get("raw_text")
-            or raw_payload.get("summary")
-            or ""
-        )
         return Document(page_content=page_content, metadata=metadata)
 
 
@@ -372,7 +406,9 @@ def _bm25_scroll_search(
             denom = tf + k1 * (1.0 - b + b * (dl / max(avg_dl, 1e-9)))
             score += idf * ((tf * (k1 + 1.0)) / max(denom, 1e-9))
         if score > 0.0:
-            scored_hits.append(BM25Hit(rec.id, score, dict(rec.payload or {})))
+            hit_payload = dict(rec.payload or {})
+            hit_payload.pop("page_content", None)
+            scored_hits.append(BM25Hit(rec.id, score, hit_payload))
 
     scored_hits.sort(key=lambda h: h.score, reverse=True)
     return scored_hits[:top_k]
@@ -409,6 +445,7 @@ class QdrantVectorStoreManager(BaseVectorStoreManager):
         self.prefer_fallback = prefer_fallback
         self.primary_model = primary_model
         self.fallback_model = fallback_model
+        self._collection_ensured = False
 
         if vector_store is not None:
             target_col = collection_name or getattr(vector_store, "collection_name", None) or (
@@ -426,6 +463,7 @@ class QdrantVectorStoreManager(BaseVectorStoreManager):
             qd_client = getattr(vector_store, "client", None) or client
             if ensure_collection_exists and qd_client is not None:
                 ensure_qdrant_collection(qd_client, target_col, vector_size=dimension)
+                self._collection_ensured = True
 
             if (
                 target_col == getattr(vector_store, "collection_name", None)
@@ -460,6 +498,7 @@ class QdrantVectorStoreManager(BaseVectorStoreManager):
         )
         if ensure_collection_exists:
             ensure_qdrant_collection(qd_client, target_col, vector_size=dimension)
+            self._collection_ensured = True
 
         active_embedding = resolve_embeddings_adapter(
             embedding=embedding,
@@ -499,7 +538,12 @@ class QdrantVectorStoreManager(BaseVectorStoreManager):
     ) -> str:
         col = collection_name or self._collection_name
         dim = vector_size or self.dimension
-        return ensure_qdrant_collection(self._client, col, vector_size=dim, distance=distance)
+        if self._client is None:
+            return col
+        ensured = ensure_qdrant_collection(self._client, col, vector_size=dim, distance=distance)
+        if col == self._collection_name:
+            self._collection_ensured = True
+        return ensured
 
     def ensure_indexes(self, collection_name: Optional[str] = None) -> List[str]:
         col = collection_name or self._collection_name
@@ -532,6 +576,8 @@ class QdrantVectorStoreManager(BaseVectorStoreManager):
     ) -> List[str]:
         if not documents:
             return []
+        if not self._collection_ensured and self._client is not None:
+            self.ensure_collection()
         with logfire_span(
             "qdrant.add_documents",
             collection=self._collection_name,
@@ -635,6 +681,8 @@ class QdrantVectorStoreManager(BaseVectorStoreManager):
                     vector_size=dim,
                     distance=distance,
                 )
+                if col == self._collection_name:
+                    self._collection_ensured = True
                 points_count = _get_collection_points_count(self._client, col)
                 logger.info(
                     f"Successfully wiped and re-created empty Qdrant collection '{col}' (points: {points_count})."

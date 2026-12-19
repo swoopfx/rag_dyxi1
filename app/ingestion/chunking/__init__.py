@@ -11,10 +11,13 @@ from app.ingestion.chunking.chunker import (
     chunk_multimodal_documents,
     chunk_text,
     enrich_chunks_with_contextual_metadata,
+    extract_source_folder,
     is_digital_pdf,
     slice_pdf_to_page_batches,
     stream_chunks,
     stream_convert_and_chunk,
+    summarize_image_with_low_level_llm,
+    summarize_table_with_low_level_llm,
 )
 
 __all__ = [
@@ -28,8 +31,11 @@ __all__ = [
     "chunk_multimodal_documents",
     "chunk_text",
     "enrich_chunks_with_contextual_metadata",
+    "extract_source_folder",
     "is_digital_pdf",
     "slice_pdf_to_page_batches",
     "stream_chunks",
     "stream_convert_and_chunk",
+    "summarize_image_with_low_level_llm",
+    "summarize_table_with_low_level_llm",
 ]

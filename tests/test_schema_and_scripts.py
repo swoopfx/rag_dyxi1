@@ -105,8 +105,10 @@ def test_env_table_names_and_constants():
     assert ExtractedFormulaRecord.__tablename__ == settings.TABLE_NAME_FORMULAS
 
     # Verify other constants in settings
+    from app.services.retreival.embeddings import DEFAULT_DIMENSION
     assert settings.QDRANT_COLLECTION == "dyxi_stag"
-    assert settings.EMBEDDING_DIMENSION == 768
+    assert settings.EMBEDDING_DIMENSION == 1024
+    assert DEFAULT_DIMENSION == settings.EMBEDDING_DIMENSION
     assert settings.RETRIEVAL_TOP_K == 5
     assert settings.CHUNK_MAX_TOKENS == 1200
     assert settings.MYSQL_USER == "root"
@@ -563,6 +565,7 @@ def test_env_configuration_centralized():
         "TABLE_NAME_TABLES",
         "TABLE_NAME_IMAGES",
         "TABLE_NAME_FORMULAS",
+        "EMBEDDING_DIMENSION",
         "COHERE_RERANK_MODEL",
         "COHERE_RERANK_TOP_N",
         "COHERE_RERANK_MAX_TOKENS_PER_DOC",

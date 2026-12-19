@@ -8,9 +8,9 @@ with support for PDFs, images, DOCX, PPTX, HTML, and other file formats.
 from __future__ import annotations
 
 import base64
-import contextlib
 import io
 import mimetypes
+import os
 from pathlib import Path
 import re
 from typing import Any, Dict, Iterator, List, Literal, Optional, Union
@@ -32,6 +32,7 @@ except ImportError:
     genai = None  # type: ignore
     types = None  # type: ignore
 
+from app import logfire, observe_block as _logfire_span
 from app.config import settings
 
 # Docling imports
@@ -48,59 +49,6 @@ from docling_core.types.doc import (
     TableItem,
     TextItem,
 )
-
-# Logfire Observability Setup
-try:
-    import logfire
-
-    _logfire_token = getattr(settings, "LOGFIRE_TOKEN", None) or os.getenv("LOGFIRE_TOKEN")
-    logfire.configure(
-        send_to_logfire="if-token-present",
-        token=_logfire_token,
-        service_name="rag-loader-service",
-    )
-except Exception:
-    logfire = None
-
-
-class _NoopSpan:
-    """No-op span placeholder for when Logfire is unavailable."""
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        return False
-
-    def set_attribute(self, key: str, value: Any) -> None:
-        pass
-
-    def set_attributes(self, attributes: Dict[str, Any]) -> None:
-        pass
-
-    def record_exception(self, exception: BaseException) -> None:
-        pass
-
-
-_NOOP_SPAN = _NoopSpan()
-
-
-@contextlib.contextmanager
-def _logfire_span(name: str, **kwargs: Any):
-    """Context manager for Logfire distributed tracing and span telemetry."""
-    if logfire is not None:
-        try:
-            cm = logfire.span(name, **kwargs)
-        except Exception:
-            cm = None
-
-        if cm is not None:
-            with cm as span:
-                yield span
-            return
-
-    yield _NOOP_SPAN
-
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg",
                     ".tiff", ".tif", ".bmp", ".webp", ".gif"}
@@ -614,6 +562,7 @@ def build_docling_converter(
     do_ocr: bool = True,
     do_table_structure: bool = True,
     generate_page_images: bool = True,
+    generate_picture_images: Optional[bool] = None,
     images_scale: float = 2.0,
     do_formula_enrichment: bool = False,
     do_code_enrichment: bool = False,
@@ -623,6 +572,11 @@ def build_docling_converter(
     pipeline_options.do_ocr = do_ocr
     pipeline_options.do_table_structure = do_table_structure
     pipeline_options.generate_page_images = generate_page_images
+    pipeline_options.generate_picture_images = (
+        bool(generate_page_images)
+        if generate_picture_images is None
+        else bool(generate_picture_images)
+    )
     pipeline_options.images_scale = images_scale
     pipeline_options.do_formula_enrichment = do_formula_enrichment
     pipeline_options.do_code_enrichment = do_code_enrichment

@@ -402,6 +402,7 @@ def build_structured_metadata_text(
     entities: Optional[Sequence[str]] = None,
     evidence_source: Optional[str] = None,
     domain_terminology: Optional[Sequence[str]] = None,
+    source_folder: Optional[str] = None,
 ) -> str:
     """Build a canonical, deduplicated lexical text string from structured metadata for BM25 indexing.
 
@@ -444,6 +445,8 @@ def build_structured_metadata_text(
         else (norm.domain_terminology if norm else [])
     )
     raw_items.extend(headings or [])
+    if source_folder:
+        raw_items.append(source_folder)
 
     deduped = _dedup_clean_list(raw_items)
     if not deduped and cat_val:
@@ -944,7 +947,9 @@ def batch_extract_and_prepend_chunks(
 
                 # Build BM25 lexical representation of structured metadata + terminology/entities/headings
                 chunk.metadata.structured_metadata_text = build_structured_metadata_text(
-                    merged, headings=headings
+                    merged,
+                    headings=headings,
+                    source_folder=getattr(chunk.metadata, "source_folder", None),
                 )
 
                 # Build Layer 1 semantic embedding text (headings + domain terminology + summary + contextualized_text)

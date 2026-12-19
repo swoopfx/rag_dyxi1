@@ -5,7 +5,7 @@ Features:
   multimodal capabilities (text, images, and visual elements).
 - Fallback Model: Jina AI universal multimodal model ('jina-embeddings-v4')
   with native image and text embeddings and Matryoshka Representation Learning (MRL)
-  dimension truncation (default: 768), guaranteeing identical output dimensionality
+  dimension truncation (default: 1024 via EMBEDDING_DIMENSION in .env), guaranteeing identical output dimensionality
   for vector database consistency.
 - Proactive & Reactive Rate Limiting:
   * Thread-safe and async-safe Token Bucket rate limiter (configurable RPM).
@@ -15,7 +15,7 @@ Features:
 - Automatic batching with configurable batch size and concurrency control.
 - 1-to-1 vector generation: handles Gemini Embedding 2's aggregation behavior by
   concurrently embedding individual chunks in parallel batches.
-- Dimension control via Matryoshka Representation Learning (MRL) (e.g. 768, 512, 256).
+- Dimension control via Matryoshka Representation Learning (MRL) (e.g. 1024, 768, 512, 256).
 - Low latency via concurrent parallel requests and persistent client connection pooling.
 - Synchronous and asynchronous APIs for text, image, and multimodal inputs.
 """
@@ -24,10 +24,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from contextlib import contextmanager
 import io
 import math
-import contextlib
 import mimetypes
 import os
 from pathlib import Path
@@ -51,59 +49,8 @@ except ImportError:
     class Embeddings:  # type: ignore
         pass
 
+from app import logfire, observe_block as _logfire_span
 from app.config import settings
-
-# Logfire Observability Setup
-try:
-    import logfire
-
-    _logfire_token = getattr(settings, "LOGFIRE_TOKEN", None) or os.getenv("LOGFIRE_TOKEN")
-    logfire.configure(
-        send_to_logfire="if-token-present",
-        token=_logfire_token,
-        service_name="rag-embeddings-service",
-    )
-except Exception:
-    logfire = None
-
-
-class _NoopSpan:
-    """No-op span placeholder for when Logfire is unavailable."""
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        return False
-
-    def set_attribute(self, key: str, value: Any) -> None:
-        pass
-
-    def set_attributes(self, attributes: Dict[str, Any]) -> None:
-        pass
-
-    def record_exception(self, exception: BaseException) -> None:
-        pass
-
-
-_NOOP_SPAN = _NoopSpan()
-
-
-@contextlib.contextmanager
-def _logfire_span(name: str, **kwargs: Any):
-    """Context manager for Logfire distributed tracing and span telemetry."""
-    if logfire is not None:
-        try:
-            cm = logfire.span(name, **kwargs)
-        except Exception:
-            cm = None
-
-        if cm is not None:
-            with cm as span:
-                yield span
-            return
-
-    yield _NOOP_SPAN
 
 
 # HTTP client for Jina AI API
@@ -131,7 +78,7 @@ except ImportError:
 DEFAULT_PRIMARY_MODEL: str = "gemini-embedding-2"
 DEFAULT_FALLBACK_MODEL: str = "jina-embeddings-v4"
 JINA_API_URL: str = "https://api.jina.ai/v1/embeddings"
-DEFAULT_DIMENSION: int = 768
+DEFAULT_DIMENSION: int = int(getattr(settings, "EMBEDDING_DIMENSION", 1024))
 DEFAULT_BATCH_SIZE: int = 32
 MAX_GOOGLE_BATCH_SIZE: int = 100
 DEFAULT_MAX_CONCURRENCY: int = 8

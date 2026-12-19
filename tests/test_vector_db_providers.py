@@ -35,7 +35,13 @@ from app.ingestion.processor import (
     search_structured_metadata_bm25,
     wipe_all_storage,
 )
-from app.ingestion.vector_stores.weaviate_store import DEFAULT_WEAVIATE_PROPERTY_NAMES
+from app.ingestion.vector_stores import (
+    CANONICAL_VECTOR_PAYLOAD_FIELDS,
+    DEFAULT_QDRANT_PAYLOAD_INDEXES,
+    DEFAULT_WEAVIATE_PROPERTIES,
+    DEFAULT_WEAVIATE_PROPERTY_NAMES,
+    UNINDEXED_VECTOR_PAYLOAD_FIELDS,
+)
 
 
 class _FakeEmbeddings(Embeddings):
@@ -231,7 +237,7 @@ def test_env_declares_vector_db_provider_and_weaviate_settings():
             env_keys[k.strip()] = v.strip()
 
     assert "VECTOR_DB_PROVIDER" in env_keys
-    assert env_keys["VECTOR_DB_PROVIDER"].lower() in ("qdrant", "weaviate")
+    assert env_keys["VECTOR_DB_PROVIDER"].lower() in ("qdrant", "weaviate", "both")
     for wkey in (
         "WEAVIATE_URL",
         "WEAVIATE_API_KEY",
@@ -535,10 +541,14 @@ def test_chunker_weaviate_methods_and_payload_sanitization():
 
     vec_payload = chunk.to_vector_payload(document_id="doc-w-1")
     assert vec_payload == chunk.to_qdrant_payload(document_id="doc-w-1")
-    assert "age_band" in vec_payload and vec_payload["age_band"] is None
+    assert "age_band" not in vec_payload  # None stripped identically across Qdrant and Weaviate
+
+    vec_payload_with_none = chunk.to_vector_payload(document_id="doc-w-1", drop_none=False)
+    assert "age_band" in vec_payload_with_none and vec_payload_with_none["age_band"] is None
 
     wv_props = chunk.to_weaviate_properties(document_id="doc-w-1")
     assert wv_props == chunk.to_weaviate_payload(document_id="doc-w-1")
+    assert wv_props == chunk.to_qdrant_payload(document_id="doc-w-1", include_embedding_text=True)
     assert "age_band" not in wv_props  # None stripped for typed Weaviate properties
     assert wv_props["is_deprecated"] is False  # Booleans preserved
     assert wv_props["page_content"] == chunk.embedding_text
@@ -549,8 +559,328 @@ def test_chunker_weaviate_methods_and_payload_sanitization():
         document_id="doc-w-1", include_embedding_text=False
     )
     assert "page_content" not in wv_props_no_text
+    assert wv_props_no_text == vec_payload
 
     wv_obj = chunk.to_weaviate_object(document_id="doc-w-1")
     assert len(wv_obj["uuid"]) == 36
     assert wv_obj["text_to_embed"] == chunk.embedding_text
     assert wv_obj["properties"]["chunk_id"] == chunk.chunk_id
+
+
+def test_qdrant_and_weaviate_canonical_46_field_schema_parity():
+    """Verify Qdrant indexes + unindexed fields match Weaviate properties and CANONICAL_VECTOR_PAYLOAD_FIELDS 1-to-1."""
+    qdrant_indexed = set(DEFAULT_QDRANT_PAYLOAD_INDEXES.keys())
+    weaviate_props = set(DEFAULT_WEAVIATE_PROPERTY_NAMES)
+
+    assert len(CANONICAL_VECTOR_PAYLOAD_FIELDS) == 46
+    assert len(DEFAULT_WEAVIATE_PROPERTIES) == 46
+    assert len(qdrant_indexed) == 44
+    assert UNINDEXED_VECTOR_PAYLOAD_FIELDS == {"raw_text", "base64_uri"}
+    assert qdrant_indexed.isdisjoint(UNINDEXED_VECTOR_PAYLOAD_FIELDS)
+    assert qdrant_indexed | UNINDEXED_VECTOR_PAYLOAD_FIELDS == weaviate_props
+    assert weaviate_props == CANONICAL_VECTOR_PAYLOAD_FIELDS
+
+    # Weaviate only allows index_range_filters=True on scalar INT, NUMBER, or DATE properties
+    from weaviate.classes.config import DataType
+    range_allowed_types = {DataType.INT, DataType.NUMBER, DataType.DATE}
+    for prop in DEFAULT_WEAVIATE_PROPERTIES:
+        if getattr(prop, "index_range_filters", False):
+            assert prop.data_type in range_allowed_types, (
+                f"Property '{prop.name}' ({prop.data_type}) cannot set index_range_filters=True in Weaviate"
+            )
+
+    # Verify ensure_weaviate_collection falls back to HFresh when a cluster rejects HNSW
+    from app.ingestion.vector_stores.weaviate_store import ensure_weaviate_collection
+    hfresh_client = _InMemoryWeaviateClient()
+    orig_create = hfresh_client.collections.create
+    attempts = []
+
+    def _reject_hnsw_then_accept(name, **kwargs):
+        vec_cfg = kwargs.get("vector_config")
+        idx_cfg = getattr(vec_cfg, "vectorIndexConfig", None) or getattr(vec_cfg, "vector_index_config", None)
+        attempts.append(type(idx_cfg).__name__)
+        if len(attempts) == 1:
+            raise RuntimeError("hnsw is not allowed for vector_index_type. Allowed values: hfresh.")
+        return orig_create(name=name, **kwargs)
+
+    hfresh_client.collections.create = _reject_hnsw_then_accept
+    created_name = ensure_weaviate_collection(hfresh_client, collection_name="dyxi-stag")
+    assert created_name == "Dyxi_stag"
+    assert hfresh_client.collections.exists("Dyxi_stag")
+    assert len(attempts) == 2
+    assert "HFresh" in attempts[1]
+
+    # Verify previously mismatched and live dyxi-stag fields are all covered
+    for required_indexed in (
+        "page_content",
+        "table_summary",
+        "image_summary",
+        "source_folder",
+        "docling_child_refs",
+        "caption",
+        "num_rows",
+        "num_cols",
+        "description",
+        "label",
+        "saved_path",
+        "latex",
+        "context",
+        "model_used",
+        "timestamp",
+    ):
+        assert required_indexed in qdrant_indexed
+        assert required_indexed in weaviate_props
+
+
+def test_qdrant_and_weaviate_end_to_end_stored_payload_and_read_parity(tmp_path):
+    """Verify Qdrant and Weaviate store identical flat 46-field payloads (no None, authoritative page_content) and return identical read shapes."""
+    from app.ingestion.loader.load import ExtractedFormula, ExtractedImage
+
+    source_dir = tmp_path / "true_data"
+    source_dir.mkdir(parents=True, exist_ok=True)
+    source_file = str(source_dir / "Autism_Sensory_Guide.md")
+
+    doc = MultimodalDocument(
+        file_path=source_file,
+        file_name="Autism_Sensory_Guide.md",
+        file_extension=".md",
+        plain_text=(
+            "Caregiver guide from NAEYC for autistic children ages 2-6: "
+            "sensory-friendly tactile process art supports emotional regulation."
+        ),
+        tables=[
+            ExtractedTable(
+                index=0,
+                markdown="| Activity | Support |\n|---|---|\n| Clay | Choice board |",
+                data_rows=[["Activity", "Support"], ["Clay", "Choice board"]],
+                num_rows=1,
+                num_cols=2,
+                caption="Sensory Clay Options",
+                page_no=1,
+            )
+        ],
+        images=[
+            ExtractedImage(
+                index=0,
+                caption="Calm Corner Visual",
+                description="Diagram of a low-stimulation calm corner.",
+                label="diagram",
+                saved_path="/tmp/calm.png",
+                base64_uri="data:image/png;base64,iVBORw0KGgo=",
+                page_no=1,
+            )
+        ],
+        formulas=[
+            ExtractedFormula(
+                index=0,
+                latex=r"\text{ZPD} = A - I",
+                context="Scaffolding gap",
+                page_no=1,
+            )
+        ],
+    )
+
+    qd_client = QdrantClient(":memory:")
+    qd_mgr = QdrantVectorStoreManager(
+        collection_name="parity_col",
+        client=qd_client,
+        embedding=_FakeEmbeddings(),
+        dimension=4,
+    )
+    wv_client = _InMemoryWeaviateClient()
+    wv_mgr = WeaviateVectorStoreManager(
+        collection_name="parity_col",
+        client=wv_client,
+        embedding=_FakeEmbeddings(),
+        dimension=4,
+    )
+
+    mysql_q = MySQLMetadataManager(database_url=f"sqlite:///{tmp_path / 'q.db'}")
+    mysql_w = MySQLMetadataManager(database_url=f"sqlite:///{tmp_path / 'w.db'}")
+
+    for mgr, db_mgr in ((qd_mgr, mysql_q), (wv_mgr, mysql_w)):
+        wf = LangChainIngestionWorkflow(
+            mysql_manager=db_mgr,
+            vector_store_manager=mgr,
+            dimension=4,
+            enable_metadata_prepending=True,
+            enable_llm_tagging=False,
+        )
+        s0 = {"document": doc, "file_path": source_file, "start_time": 0.0}
+        s1 = wf._chunk_step(s0)
+        s2 = wf._prepare_documents_step(s1)
+        wf._store_step(s2)
+
+    qd_records, _ = qd_client.scroll("parity_col", limit=20, with_payload=True, with_vectors=False)
+    qd_by_type = {r.payload["content_type"]: dict(r.payload) for r in qd_records}
+    wv_by_type = {
+        obj["properties"]["content_type"]: dict(obj["properties"])
+        for obj in wv_client._store["Parity_col"]["objects"].values()
+    }
+
+    assert set(qd_by_type.keys()) == {"text", "table_summary", "image_summary", "formula_summary"}
+    assert set(wv_by_type.keys()) == set(qd_by_type.keys())
+
+    for ctype in ("text", "table_summary", "image_summary", "formula_summary"):
+        q_payload = qd_by_type[ctype]
+        w_payload = wv_by_type[ctype]
+        # Exact key parity and strict canonical 46-field compliance
+        assert set(q_payload.keys()) == set(w_payload.keys()), f"Key mismatch for {ctype}"
+        assert set(q_payload.keys()) <= CANONICAL_VECTOR_PAYLOAD_FIELDS
+        # No None values stored in either backend
+        assert all(v is not None for v in q_payload.values())
+        assert all(v is not None for v in w_payload.values())
+        # Identical values (except timestamp which differs by milliseconds)
+        for key in q_payload:
+            if key == "timestamp":
+                assert isinstance(q_payload[key], str) and isinstance(w_payload[key], str)
+            else:
+                assert q_payload[key] == w_payload[key], f"Value mismatch for {ctype}.{key}"
+        assert q_payload["source_folder"] == "true_data"
+
+    assert "table_summary" in qd_by_type["table_summary"]
+    assert "image_summary" in qd_by_type["image_summary"]
+    assert qd_by_type["image_summary"]["base64_uri"] == "data:image/png;base64,iVBORw0KGgo="
+
+    # Verify read-path parity: page_content is popped from Document.metadata on BOTH backends
+    qd_docs = qd_mgr.similarity_search("sensory", top_k=4)
+    wv_docs = wv_mgr.similarity_search("sensory", top_k=4)
+    assert len(qd_docs) == 4 and len(wv_docs) == 4
+    for d, _ in qd_docs:
+        assert "page_content" not in d.metadata
+        assert d.page_content
+    for d, _ in wv_docs:
+        assert "page_content" not in d.metadata
+        assert d.page_content
+
+    # Verify hydration returns docling_child_refs, timestamp, source_folder, table_summary, image_summary
+    qd_hits = retrieve_similar_chunks("sensory", top_k=4, vector_store_manager=qd_mgr, mysql_manager=mysql_q)
+    wv_hits = retrieve_similar_chunks("sensory", top_k=4, vector_store_manager=wv_mgr, mysql_manager=mysql_w)
+    for hits in (qd_hits, wv_hits):
+        assert len(hits) == 4
+        for h in hits:
+            assert h["source_folder"] == "true_data"
+            assert h["timestamp"] is not None
+            assert isinstance(h["docling_child_refs"], list)
+        tbl_hit = next(h for h in hits if h["content_type"] == "table_summary")
+        assert tbl_hit["table_summary"]
+        img_hit = next(h for h in hits if h["content_type"] == "image_summary")
+        assert img_hit["image_summary"]
+        assert img_hit["base64_uri"] == "data:image/png;base64,iVBORw0KGgo="
+
+
+def test_processor_targets_both_qdrant_and_weaviate_with_folder_and_image_base64(tmp_path, monkeypatch):
+    """Verify processor targets BOTH Qdrant & Weaviate, differentiates chunks by source_folder, and embeds base64_uri."""
+    from PIL import Image
+    from app.ingestion.loader.load import ExtractedImage
+    from app.ingestion.processor import DualVectorStoreManager
+
+    monkeypatch.setattr(settings, "VECTOR_DB_PROVIDER", "both")
+    assert get_active_vector_db_provider() == "both"
+
+    game_dir = tmp_path / "game"
+    game_dir.mkdir(parents=True, exist_ok=True)
+    doc_path = game_dir / "Sensory_Game_Guide.md"
+    doc_path.write_text("Cooperative sensory game rules for ages 2-6.", encoding="utf-8")
+
+    pil_img = Image.new("RGB", (24, 24), color=(15, 180, 90))
+    doc_game = MultimodalDocument(
+        file_path=str(doc_path),
+        file_name="Sensory_Game_Guide.md",
+        file_extension=".md",
+        plain_text="Cooperative sensory game rules for autistic children ages 2-6.",
+        images=[
+            ExtractedImage(
+                index=0,
+                caption="Game Turn Card",
+                description="Visual turn-taking card for sensory play.",
+                label="picture",
+                page_no=1,
+                image=pil_img,
+            )
+        ],
+    )
+
+    qdrant_client = QdrantClient(":memory:")
+    weaviate_client = _InMemoryWeaviateClient()
+    db_path = tmp_path / "dual_processor_test.db"
+    mysql_mgr = MySQLMetadataManager(database_url=f"sqlite:///{db_path}")
+
+    with patch(
+        "app.ingestion.vector_stores.qdrant_store._init_qdrant_client",
+        return_value=qdrant_client,
+    ), patch(
+        "app.ingestion.vector_stores.weaviate_store._init_weaviate_client",
+        return_value=weaviate_client,
+    ):
+        workflow = LangChainIngestionWorkflow(
+            mysql_manager=mysql_mgr,
+            collection_name="dual_neuro_test",
+            dimension=4,
+            enable_metadata_prepending=True,
+            enable_llm_tagging=False,
+        )
+        assert workflow.vector_db_provider == "both"
+        assert isinstance(workflow.vector_store_manager, DualVectorStoreManager)
+
+        fake_emb = _FakeEmbeddings()
+        workflow.vector_store_manager._active_embedding = fake_emb
+        workflow.vector_store_manager.qdrant_manager._vector_store._embeddings = fake_emb
+        workflow.vector_store_manager.weaviate_manager._active_embedding = fake_emb
+        workflow.vector_store_manager.weaviate_manager._vector_store._embedding = fake_emb
+
+        s0 = {"document": doc_game, "file_path": str(doc_path), "start_time": 0.0}
+        s1 = workflow._chunk_step(s0)
+        s2 = workflow._prepare_documents_step(s1)
+        summary = workflow._store_step(s2)
+
+        assert summary.vector_db == "both"
+        counts = workflow.vector_store_manager.get_points_counts()
+        assert counts["qdrant"] == 2
+        assert counts["weaviate"] == 2
+
+        qd_points, _ = qdrant_client.scroll(collection_name="dual_neuro_test", with_payload=True)
+        assert len(qd_points) == 2
+        for pt in qd_points:
+            assert pt.payload["source_folder"] == "game"
+            assert "game" in pt.payload["structured_metadata_text"].lower()
+            assert all(v is not None for v in pt.payload.values())
+        qd_img_pts = [p for p in qd_points if p.payload.get("content_type") == "image_summary"]
+        assert len(qd_img_pts) == 1
+        assert str(qd_img_pts[0].payload.get("base64_uri", "")).startswith("data:image/png;base64,")
+        assert qd_img_pts[0].payload.get("image_summary")
+        assert "table_summary" not in qd_img_pts[0].payload
+
+        wv_objs = list(weaviate_client._store["Dual_neuro_test"]["objects"].values())
+        assert len(wv_objs) == 2
+        for obj in wv_objs:
+            assert obj["properties"]["source_folder"] == "game"
+            assert "game" in obj["properties"]["structured_metadata_text"].lower()
+            assert all(v is not None for v in obj["properties"].values())
+        wv_img_objs = [o for o in wv_objs if o["properties"].get("content_type") == "image_summary"]
+        assert len(wv_img_objs) == 1
+        assert str(wv_img_objs[0]["properties"].get("base64_uri", "")).startswith("data:image/png;base64,")
+        assert wv_img_objs[0]["properties"].get("image_summary")
+        assert "table_summary" not in wv_img_objs[0]["properties"]
+
+        mysql_rows = mysql_mgr.query_chunks_by_metadata(source_folder="game")
+        assert len(mysql_rows) == 1
+        assert mysql_rows[0]["source_folder"] == "game"
+
+        qd_hits = workflow.vector_store_manager.qdrant_manager.similarity_search(
+            "sensory game", top_k=5, metadata_filters={"source_folder": "game"}
+        )
+        wv_hits = workflow.vector_store_manager.weaviate_manager.similarity_search(
+            "sensory game", top_k=5, metadata_filters={"source_folder": "game"}
+        )
+        assert len(qd_hits) == 2
+        assert len(wv_hits) == 2
+
+        wipe_res = wipe_all_storage(
+            collection_name="dual_neuro_test",
+            mysql_manager=mysql_mgr,
+            vector_store_manager=workflow.vector_store_manager,
+        )
+        assert wipe_res["vector_db_provider"] == "both"
+        assert wipe_res["qdrant_points_remaining"] == 0
+        assert wipe_res["weaviate_objects_remaining"] == 0

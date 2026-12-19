@@ -34,9 +34,24 @@ Architecture & Scope:
 
 from __future__ import annotations
 
+import base64
 import io
+import mimetypes
+import os
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Union
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple, Union
+
+try:
+    from PIL import Image
+except ImportError:
+    Image = None  # type: ignore
+
+try:
+    from google import genai
+    from google.genai import types as genai_types
+except ImportError:
+    genai = None  # type: ignore
+    genai_types = None  # type: ignore
 
 try:
     from loguru import logger
@@ -58,10 +73,10 @@ from docling_core.types.io import DocumentStream
 
 # Project imports
 from app.config import settings
-from app.ingestion.loader.load import MultimodalDocument
+from app.ingestion.loader.load import ExtractedImage, ExtractedTable, MultimodalDocument
 from app.ingestion.vector_stores.base import (
+    build_canonical_vector_payload,
     logfire_span as _logfire_span,
-    sanitize_weaviate_properties,
     to_valid_uuid,
 )
 
@@ -84,6 +99,18 @@ DEFAULT_TABLE_BATCH_SIZE: int = 4
 DEFAULT_DOCUMENT_TIMEOUT: float = 120.0
 # Minimum average characters/page to classify PDF as digital
 MIN_DIGITAL_TEXT_CHARS: int = 40
+
+# Supported standalone image and tabular document extensions
+IMAGE_DOCUMENT_EXTENSIONS = frozenset(
+    {".png", ".jpg", ".jpeg", ".tiff", ".tif", ".bmp", ".webp", ".gif"}
+)
+TABLE_DOCUMENT_EXTENSIONS = frozenset({".csv", ".tsv", ".xlsx", ".xls"})
+
+# Low-level Google LLM defaults for fast, cost-efficient image & table explanation/summarization
+DEFAULT_MULTIMODAL_LLM_MODEL: str = (
+    getattr(settings, "METADATA_EXTRACTION_MODEL", None) or "gemini-3.1-flash-lite"
+)
+DEFAULT_MULTIMODAL_LLM_FALLBACK_MODEL: str = "gemini-3.5-flash-lite"
 
 
 # ==============================================================================
@@ -264,6 +291,26 @@ class ChunkMetadata(BaseModel):
         default_factory=list,
         description="Layer 3: Semantic Docling item labels merged into this chunk (e.g. paragraph, list_item, table)",
     )
+    content_type: str = Field(
+        default="text",
+        description="Semantic chunk content type ('text', 'image_summary', 'table_summary')",
+    )
+    table_summary: Optional[str] = Field(
+        default=None,
+        description="Generated LLM summary of a table present in or associated with this chunk",
+    )
+    image_summary: Optional[str] = Field(
+        default=None,
+        description="Generated LLM summary of an image present in or associated with this chunk",
+    )
+    source_folder: Optional[str] = Field(
+        default=None,
+        description="Immediate parent folder name from which the document was extracted (e.g. 'game')",
+    )
+    base64_uri: Optional[str] = Field(
+        default=None,
+        description="Base64 Data URI of an extracted Docling image (e.g. data:image/png;base64,...)",
+    )
     extra: Dict[str, Any] = Field(
         default_factory=dict, description="Additional custom metadata from loader or caller"
     )
@@ -283,6 +330,10 @@ class ChunkMetadata(BaseModel):
             single_cd = out.pop("cognitive_domain")
             if single_cd and not out.get("cognitive_domains"):
                 out["cognitive_domains"] = [single_cd] if isinstance(single_cd, str) else list(single_cd)
+        if not out.get("source_folder") and out.get("source_file"):
+            inferred_folder = extract_source_folder(out.get("source_file"))
+            if inferred_folder:
+                out["source_folder"] = inferred_folder
         return out
 
     @property
@@ -362,6 +413,7 @@ class ChunkMetadata(BaseModel):
             entities=self.entities,
             evidence_source=self.evidence_source,
             domain_terminology=self.domain_terminology,
+            source_folder=self.source_folder,
         )
 
 
@@ -394,8 +446,46 @@ class ProcessedChunk(BaseModel):
         default=None,
         description="Chunk text with prepended metadata context (titles, headers, category, summary) for embedding optimization",
     )
+    page_content: Optional[str] = Field(
+        default=None,
+        description="Content stored under the page_content key; for images and tables holds the LLM explanation, interpretation, and summary",
+    )
     metadata: ChunkMetadata = Field(...,
                                     description="Structural metadata and provenance")
+
+    def model_post_init(self, __context: Any) -> None:
+        """Ensure page_content includes delimited image_summary/table_summary if present on the chunk."""
+        img_sum = (self.metadata.image_summary or "").strip()
+        tbl_sum = (self.metadata.table_summary or "").strip()
+        if img_sum or tbl_sum:
+            base = (
+                self.page_content
+                if (self.page_content and self.page_content.strip())
+                else (
+                    self.prepended_text
+                    if (self.prepended_text and self.prepended_text.strip())
+                    else (self.contextualized_text if self.contextualized_text.strip() else self.text)
+                )
+            )
+            self.page_content = _merge_summaries_into_page_content(
+                base,
+                image_summary=img_sum or None,
+                table_summary=tbl_sum or None,
+            )
+
+    @property
+    def resolved_page_content(self) -> str:
+        """Return page_content ensuring image_summary and table_summary are included with delimiters if absent."""
+        base = (
+            self.page_content
+            if (self.page_content and self.page_content.strip())
+            else self.embedding_text
+        )
+        return _merge_summaries_into_page_content(
+            base,
+            image_summary=self.metadata.image_summary,
+            table_summary=self.metadata.table_summary,
+        )
 
     @property
     def embedding_text(self) -> str:
@@ -403,7 +493,8 @@ class ProcessedChunk(BaseModel):
 
         What:
             Returns prepended_text (containing prepended titles, headers, category, and summary)
-            if available, otherwise falls back to contextualized_text or raw text.
+            if available, otherwise falls back to page_content, contextualized_text, or raw text,
+            ensuring any image_summary/table_summary on the chunk are included with delimiters.
 
         Why:
             Injecting prepended metadata context optimizes embedding density, allowing
@@ -411,8 +502,16 @@ class ProcessedChunk(BaseModel):
             topical category directly in the dense vector.
         """
         if self.prepended_text and self.prepended_text.strip():
-            return self.prepended_text
-        return self.contextualized_text if self.contextualized_text.strip() else self.text
+            base = self.prepended_text
+        elif self.page_content and self.page_content.strip():
+            base = self.page_content
+        else:
+            base = self.contextualized_text if self.contextualized_text.strip() else self.text
+        return _merge_summaries_into_page_content(
+            base,
+            image_summary=self.metadata.image_summary,
+            table_summary=self.metadata.table_summary,
+        )
 
     @property
     def page_numbers(self) -> List[int]:
@@ -460,11 +559,20 @@ class ProcessedChunk(BaseModel):
                 if k != "document_id"
             },
             # Chunking telemetry
+            "content_type": self.metadata.content_type or "text",
             "index": self.index,
             "num_tokens": self.metadata.num_tokens,
             "doc_items_count": self.metadata.doc_items_count,
             "is_contextualized": self.metadata.is_contextualized,
         }
+        if self.metadata.source_folder:
+            metadata["source_folder"] = self.metadata.source_folder
+        if self.metadata.base64_uri:
+            metadata["base64_uri"] = self.metadata.base64_uri
+        if self.metadata.table_summary and self.metadata.table_summary.strip():
+            metadata["table_summary"] = self.metadata.table_summary.strip()
+        if self.metadata.image_summary and self.metadata.image_summary.strip():
+            metadata["image_summary"] = self.metadata.image_summary.strip()
         if self.metadata.extra:
             metadata.update(self.metadata.extra)
 
@@ -477,17 +585,28 @@ class ProcessedChunk(BaseModel):
         self,
         document_id: str,
         extra_payload: Optional[Dict[str, Any]] = None,
+        *,
+        include_embedding_text: Optional[bool] = None,
+        text_key: str = "page_content",
+        drop_none: bool = True,
+        strict_schema: bool = True,
     ) -> Dict[str, Any]:
-        """Build deduplicated 3-layer vector payload (Layer 2 filters, BM25 text, header, Layer 3 evidence).
+        """Build canonical 46-field flat 3-layer vector payload shared 1-to-1 by Qdrant and Weaviate.
 
         Layer 1 (`summary`, `contextualized_text`, `headings`, `domain_terminology`) is
         embedded into the dense vector via `self.embedding_text` and persisted in MySQL, while
         `prepended_metadata_header` preserves the exact header string and `structured_metadata_text`
         supports native Qdrant/Weaviate BM25 full-text ranking over structured metadata.
         """
-        payload: Dict[str, Any] = {
-            "content_type": "text",
+        content_type = self.metadata.content_type or "text"
+        has_tbl_sum = bool(self.metadata.table_summary and self.metadata.table_summary.strip())
+        has_img_sum = bool(self.metadata.image_summary and self.metadata.image_summary.strip())
+
+        raw_payload: Dict[str, Any] = {
+            "content_type": content_type,
             "summary": self.metadata.summary,
+            "table_summary": self.metadata.table_summary.strip() if has_tbl_sum else None,
+            "image_summary": self.metadata.image_summary.strip() if has_img_sum else None,
             "prepended_metadata_header": self.metadata.prepended_metadata_header,
             "structured_metadata_text": self.metadata.to_structured_metadata_text(),
             # Layer 2 — Structured metadata (hard filtering)
@@ -498,18 +617,55 @@ class ProcessedChunk(BaseModel):
                 chunk_id=self.chunk_id,
                 raw_text=self.text,
             ),
+            "source_folder": self.metadata.source_folder,
+            "base64_uri": self.metadata.base64_uri,
         }
         if extra_payload:
-            payload.update(extra_payload)
-        return payload
+            raw_payload.update(extra_payload)
+
+        content_text: Optional[str] = None
+        active_content_key = ""
+        if include_embedding_text is True and text_key:
+            content_text = self.embedding_text
+            active_content_key = text_key
+        elif include_embedding_text is False and text_key:
+            raw_payload.pop(text_key, None)
+        elif (
+            include_embedding_text is None
+            and text_key
+            and (content_type in ("image_summary", "table_summary") or has_tbl_sum or has_img_sum)
+        ):
+            resolved_pc = self.resolved_page_content
+            if resolved_pc:
+                content_text = resolved_pc
+                active_content_key = text_key
+
+        return build_canonical_vector_payload(
+            raw_payload,
+            content_text=content_text,
+            content_key=active_content_key,
+            drop_none=drop_none,
+            strict_schema=strict_schema,
+        )
 
     def to_qdrant_payload(
         self,
         document_id: str,
         extra_payload: Optional[Dict[str, Any]] = None,
+        *,
+        include_embedding_text: Optional[bool] = None,
+        text_key: str = "page_content",
+        drop_none: bool = True,
     ) -> Dict[str, Any]:
-        """Build deduplicated Qdrant vector payload containing Layer 2 filters, BM25 text, header, and Layer 3 evidence."""
-        return self.to_vector_payload(document_id=document_id, extra_payload=extra_payload)
+        """Build canonical sanitized Qdrant vector payload matching the 46-field flat 3-layer schema."""
+        return self.to_vector_payload(
+            document_id=document_id,
+            extra_payload=extra_payload,
+            include_embedding_text=include_embedding_text,
+            text_key=text_key,
+            drop_none=drop_none,
+            strict_schema=True,
+        )
 
     def to_weaviate_properties(
         self,
@@ -518,15 +674,19 @@ class ProcessedChunk(BaseModel):
         include_embedding_text: bool = True,
         extra_properties: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """Build sanitized, flat Weaviate v4 property dictionary matching the 3-layer schema.
+        """Build sanitized, flat Weaviate v4 property dictionary matching the 46-field 3-layer schema.
 
         Strips `None` values so typed Weaviate properties remain clean, normalizes iterables/datetimes,
         and places `self.embedding_text` under `text_key` when `include_embedding_text=True`.
         """
-        props = self.to_vector_payload(document_id=document_id, extra_payload=extra_properties)
-        if include_embedding_text and text_key:
-            props[text_key] = self.embedding_text
-        return sanitize_weaviate_properties(props)
+        return self.to_vector_payload(
+            document_id=document_id,
+            extra_payload=extra_properties,
+            include_embedding_text=include_embedding_text,
+            text_key=text_key,
+            drop_none=True,
+            strict_schema=True,
+        )
 
     def to_weaviate_payload(
         self,
@@ -562,8 +722,10 @@ class ProcessedChunk(BaseModel):
         }
 
     def to_dict(self) -> Dict[str, Any]:
-        """Convert chunk to a JSON-serializable dictionary."""
-        return self.model_dump()
+        """Convert chunk to a JSON-serializable dictionary with populated `page_content`."""
+        data = self.model_dump()
+        data["page_content"] = self.resolved_page_content
+        return data
 
 
 # ==============================================================================
@@ -892,6 +1054,426 @@ def _link_chunk_relationships(
         meta.related_chunk_ids = related
 
 
+# ==============================================================================
+# LOW-LEVEL GOOGLE LLM IMAGE & TABLE EXTRACTION / SUMMARIZATION
+# ==============================================================================
+
+
+def extract_source_folder(source_file: Optional[Union[str, Path]]) -> Optional[str]:
+    """Extract the immediate parent folder name from a source file path or URL (e.g. 'DATA/game/a.pdf' -> 'game')."""
+    if source_file is None:
+        return None
+    raw = str(source_file).strip()
+    if not raw or raw in ("document", "BytesIO"):
+        return None
+    if raw.startswith(("http://", "https://")):
+        from urllib.parse import urlparse
+
+        parsed = urlparse(raw)
+        parts = [seg for seg in parsed.path.split("/") if seg]
+        if len(parts) >= 2:
+            return parts[-2]
+        return None
+    normalized = raw.replace("\\", "/")
+    if "/" not in normalized:
+        return None
+    parent_name = Path(raw).parent.name.strip()
+    if not parent_name or parent_name in (".", "..", "/", "\\"):
+        return None
+    return parent_name
+
+
+def _merge_summaries_into_page_content(
+    base_content: Optional[str],
+    image_summary: Optional[str] = None,
+    table_summary: Optional[str] = None,
+    delimiter: str = "\n\n---\n",
+) -> str:
+    """Append image_summary and/or table_summary to content with a clear delimiter if not already present."""
+    content = (base_content or "").strip()
+    img_sum = (image_summary or "").strip()
+    tbl_sum = (table_summary or "").strip()
+
+    if img_sum and img_sum not in content:
+        block = f"[Image Summary]\n{img_sum}"
+        content = f"{content}{delimiter}{block}" if content else block
+
+    if tbl_sum and tbl_sum not in content:
+        block = f"[Table Summary]\n{tbl_sum}"
+        content = f"{content}{delimiter}{block}" if content else block
+
+    return content
+
+
+def _image_to_base64_uri(image_source: Any) -> Optional[str]:
+    """Convert a PIL Image, bytes, file path, data URI, or ExtractedImage to a base64 Data URI string."""
+    if image_source is None:
+        return None
+    if isinstance(image_source, str) and image_source.startswith("data:") and ";base64," in image_source:
+        return image_source
+    if hasattr(image_source, "base64_uri") and getattr(image_source, "base64_uri", None):
+        return str(getattr(image_source, "base64_uri"))
+    img_bytes, mime = _image_to_bytes_and_mime(image_source)
+    if not img_bytes:
+        return None
+    encoded = base64.b64encode(img_bytes).decode("utf-8")
+    return f"data:{mime};base64,{encoded}"
+
+
+def _image_to_bytes_and_mime(image_source: Any) -> Tuple[Optional[bytes], str]:
+    """Normalize a PIL Image, bytes, data URI, file path, or ExtractedImage to (bytes, mime_type)."""
+    if image_source is None:
+        return None, "image/png"
+
+    # Duck-typed ExtractedImage support
+    if hasattr(image_source, "image") or hasattr(image_source, "base64_uri") or hasattr(image_source, "saved_path"):
+        pil_obj = getattr(image_source, "image", None)
+        if pil_obj is not None:
+            return _image_to_bytes_and_mime(pil_obj)
+        b64_uri = getattr(image_source, "base64_uri", None)
+        if b64_uri:
+            return _image_to_bytes_and_mime(b64_uri)
+        saved_path = getattr(image_source, "saved_path", None)
+        if saved_path:
+            return _image_to_bytes_and_mime(saved_path)
+        return None, "image/png"
+
+    if Image is not None and isinstance(image_source, Image.Image):
+        buf = io.BytesIO()
+        fmt = (image_source.format or "PNG").upper()
+        save_img = image_source
+        if fmt == "JPEG" and save_img.mode in ("RGBA", "P"):
+            save_img = save_img.convert("RGB")
+        save_img.save(buf, format=fmt)
+        mime = "image/jpeg" if fmt in ("JPG", "JPEG") else f"image/{fmt.lower()}"
+        return buf.getvalue(), mime
+
+    if isinstance(image_source, (bytes, bytearray)):
+        return bytes(image_source), "image/png"
+
+    if isinstance(image_source, str) and image_source.startswith("data:") and ";base64," in image_source:
+        header, b64_payload = image_source.split(";base64,", 1)
+        mime = header[5:] or "image/png"
+        try:
+            return base64.b64decode(b64_payload), mime
+        except Exception:
+            return None, mime
+
+    if isinstance(image_source, (str, Path)):
+        p = Path(image_source)
+        if p.exists() and p.is_file():
+            guessed, _ = mimetypes.guess_type(str(p))
+            return p.read_bytes(), guessed or "image/png"
+
+    return None, "image/png"
+
+
+def _invoke_low_level_google_llm(
+    prompt: str,
+    image_bytes: Optional[bytes] = None,
+    image_mime_type: str = "image/png",
+    model: Optional[str] = None,
+    fallback_model: Optional[str] = None,
+    api_key: Optional[str] = None,
+) -> str:
+    """Invoke a fast, low-cost Google Gemini model for image/table explanation, interpretation & summary."""
+    key = api_key or getattr(settings, "GEMINI_API_KEY", None) or os.getenv("GEMINI_API_KEY")
+    if not key or genai is None:
+        logger.debug("Gemini client or API key unavailable for multimodal chunk summarization.")
+        return ""
+
+    primary = model or getattr(settings, "METADATA_EXTRACTION_MODEL", None) or DEFAULT_MULTIMODAL_LLM_MODEL
+    fallback = fallback_model or DEFAULT_MULTIMODAL_LLM_FALLBACK_MODEL
+    attempt_models = list(dict.fromkeys(m for m in (primary, fallback) if m))
+
+    client = genai.Client(api_key=key)
+
+    with _logfire_span(
+        "chunker.low_level_google_llm",
+        model=primary,
+        has_image=bool(image_bytes),
+    ):
+        for attempt_model in attempt_models:
+            try:
+                if hasattr(client, "interactions") and hasattr(client.interactions, "create"):
+                    if image_bytes:
+                        b64_data = base64.b64encode(image_bytes).decode("utf-8")
+                        interaction_input: Any = [
+                            {"type": "text", "text": prompt},
+                            {
+                                "type": "image",
+                                "data": b64_data,
+                                "mime_type": image_mime_type,
+                            },
+                        ]
+                    else:
+                        interaction_input = prompt
+
+                    interaction = client.interactions.create(
+                        model=attempt_model,
+                        input=interaction_input,
+                    )
+                    out_text = getattr(interaction, "output_text", None)
+                    if out_text and str(out_text).strip():
+                        return str(out_text).strip()
+
+                if hasattr(client, "models") and hasattr(client.models, "generate_content"):
+                    if image_bytes and genai_types is not None:
+                        part = genai_types.Part.from_bytes(
+                            data=image_bytes,
+                            mime_type=image_mime_type,
+                        )
+                        contents: Any = [part, prompt]
+                    else:
+                        contents = prompt
+
+                    response = client.models.generate_content(
+                        model=attempt_model,
+                        contents=contents,
+                    )
+                    res_text = getattr(response, "text", None)
+                    if res_text and str(res_text).strip():
+                        return str(res_text).strip()
+            except Exception as e:
+                logger.warning(
+                    f"Low-level Google LLM multimodal summarization attempt with '{attempt_model}' failed: {e}"
+                )
+                continue
+
+    return ""
+
+
+def _format_rows_as_markdown(data_rows: Sequence[Sequence[Any]], max_rows: int = 40) -> str:
+    """Render raw 2D table rows as a compact Markdown table."""
+    if not data_rows:
+        return ""
+    limited = list(data_rows[:max_rows])
+    header = [str(cell).strip() for cell in limited[0]]
+    if not header:
+        return ""
+    lines = [
+        "| " + " | ".join(header) + " |",
+        "| " + " | ".join("---" for _ in header) + " |",
+    ]
+    for row in limited[1:]:
+        padded = [str(row[i]).strip() if i < len(row) else "" for i in range(len(header))]
+        lines.append("| " + " | ".join(padded) + " |")
+    return "\n".join(lines)
+
+
+def summarize_image_with_low_level_llm(
+    image: Any,
+    caption: Optional[str] = None,
+    context: Optional[str] = None,
+    label: Optional[str] = None,
+    annotations: Optional[Sequence[str]] = None,
+    description: Optional[str] = None,
+    model: Optional[str] = None,
+    fallback_model: Optional[str] = None,
+    api_key: Optional[str] = None,
+) -> str:
+    """Extract visual content and run it through a low-level Google LLM for explanation, interpretation, and summary."""
+    img_bytes, mime_type = _image_to_bytes_and_mime(image)
+
+    ctx_lines: List[str] = []
+    if label:
+        ctx_lines.append(f"Element Type: {label}")
+    if caption and str(caption).strip():
+        ctx_lines.append(f"Caption: {str(caption).strip()}")
+    if context and str(context).strip():
+        ctx_lines.append(f"Surrounding Context: {str(context).strip()}")
+    if annotations:
+        ctx_lines.append(f"Annotations: {', '.join(str(a) for a in annotations if str(a).strip())}")
+    if description and str(description).strip():
+        ctx_lines.append(f"Existing Visual Notes: {str(description).strip()}")
+    ctx_block = "\n".join(ctx_lines)
+
+    prompt = (
+        "Analyze the provided image for document retrieval indexing.\n"
+        "Provide a clear, structured response covering:\n"
+        "1. Explanation: What the image depicts (diagram, chart, table, flowchart, photo, etc.), "
+        "visible labels, axes, text, and key entities.\n"
+        "2. Interpretation: Key relationships, patterns, trends, or meaning conveyed by the visual.\n"
+        "3. Summary: A concise, self-contained summary capturing the core takeaways for search retrieval."
+    )
+    if ctx_block:
+        prompt = f"{prompt}\n\nAdditional Context:\n{ctx_block}"
+
+    if img_bytes:
+        llm_summary = _invoke_low_level_google_llm(
+            prompt=prompt,
+            image_bytes=img_bytes,
+            image_mime_type=mime_type,
+            model=model,
+            fallback_model=fallback_model,
+            api_key=api_key,
+        )
+        if llm_summary:
+            return llm_summary
+
+    # Deterministic fallback when image bytes or Gemini API are unavailable
+    parts = [f"Image ({label or 'picture'}):"]
+    if caption and str(caption).strip():
+        parts.append(f"Caption: {str(caption).strip()}.")
+    if description and str(description).strip():
+        parts.append(f"Description: {str(description).strip()}")
+    if context and str(context).strip():
+        parts.append(f"Context: {str(context).strip()}")
+    if annotations:
+        clean_annots = [str(a).strip() for a in annotations if str(a).strip()]
+        if clean_annots:
+            parts.append(f"Annotations: {', '.join(clean_annots)}.")
+    if len(parts) == 1:
+        parts.append("Visual figure extracted from document.")
+    return " ".join(parts).strip()
+
+
+def summarize_table_with_low_level_llm(
+    table_markdown: str = "",
+    table_html: Optional[str] = None,
+    data_rows: Optional[Sequence[Sequence[Any]]] = None,
+    caption: Optional[str] = None,
+    context: Optional[str] = None,
+    table_image: Any = None,
+    model: Optional[str] = None,
+    fallback_model: Optional[str] = None,
+    api_key: Optional[str] = None,
+) -> str:
+    """Run an extracted table through a low-level Google LLM for explanation, interpretation, and summary."""
+    table_repr = (table_markdown or "").strip()
+    if not table_repr and data_rows:
+        table_repr = _format_rows_as_markdown(data_rows)
+    if not table_repr and table_html:
+        table_repr = str(table_html).strip()
+
+    img_bytes, mime_type = _image_to_bytes_and_mime(table_image)
+
+    ctx_lines: List[str] = []
+    if caption and str(caption).strip():
+        ctx_lines.append(f"Table Caption: {str(caption).strip()}")
+    if context and str(context).strip():
+        ctx_lines.append(f"Surrounding Context: {str(context).strip()}")
+    ctx_block = "\n".join(ctx_lines)
+
+    prompt = (
+        "Analyze the extracted table for document retrieval indexing.\n"
+        "Provide a clear, structured response covering:\n"
+        "1. Explanation: What the table represents, its columns/headers, units, and structure.\n"
+        "2. Interpretation: Notable patterns, comparisons, trends, extremes, or key insights across rows and columns.\n"
+        "3. Summary: A concise, self-contained summary of the table's core facts for search retrieval."
+    )
+    if ctx_block:
+        prompt = f"{prompt}\n\n{ctx_block}"
+    if table_repr:
+        prompt = f"{prompt}\n\nTable Content:\n{table_repr[:12000]}"
+
+    if table_repr or img_bytes:
+        llm_summary = _invoke_low_level_google_llm(
+            prompt=prompt,
+            image_bytes=img_bytes,
+            image_mime_type=mime_type,
+            model=model,
+            fallback_model=fallback_model,
+            api_key=api_key,
+        )
+        if llm_summary:
+            return llm_summary
+
+    # Deterministic fallback when Gemini API is unavailable
+    parts: List[str] = []
+    if caption and str(caption).strip():
+        parts.append(f"Table ({str(caption).strip()}):")
+    else:
+        parts.append("Extracted table:")
+    if data_rows and len(data_rows) > 0:
+        cols = [str(c).strip() for c in data_rows[0] if str(c).strip()]
+        if cols:
+            parts.append(f"Columns: {', '.join(cols)}.")
+        parts.append(f"Rows: {max(0, len(data_rows) - 1)}.")
+        sample_rows = [
+            " | ".join(str(cell).strip() for cell in r if str(cell).strip())
+            for r in list(data_rows)[1:4]
+        ]
+        sample_rows = [s for s in sample_rows if s]
+        if sample_rows:
+            parts.append(f"Sample entries: {'; '.join(sample_rows)}.")
+    elif table_repr:
+        compact = " ".join(table_repr.splitlines())[:500]
+        parts.append(compact)
+    if context and str(context).strip():
+        parts.append(f"Context: {str(context).strip()}")
+    return " ".join(parts).strip()
+
+
+def _build_multimodal_chunk(
+    *,
+    file_id: str,
+    chunk_index: int,
+    summary: str,
+    content_type: str,
+    raw_text: Optional[str] = None,
+    source_file: Optional[str] = None,
+    page_numbers: Optional[Sequence[int]] = None,
+    headings: Optional[Sequence[str]] = None,
+    captions: Optional[Sequence[str]] = None,
+    docling_self_refs: Optional[Sequence[str]] = None,
+    docling_parent_refs: Optional[Sequence[str]] = None,
+    docling_child_refs: Optional[Sequence[str]] = None,
+    docling_labels: Optional[Sequence[str]] = None,
+    base64_uri: Optional[str] = None,
+    table_summary: Optional[str] = None,
+    image_summary: Optional[str] = None,
+    extra_metadata: Optional[Dict[str, Any]] = None,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
+) -> ProcessedChunk:
+    """Construct a ProcessedChunk storing an image/table LLM summary in `page_content`."""
+    clean_headings = [str(h).strip() for h in (headings or []) if str(h).strip()]
+    clean_captions = [str(c).strip() for c in (captions or []) if str(c).strip()]
+    contextualized = (
+        f"{' > '.join(clean_headings)}\n{summary}" if clean_headings else summary
+    )
+    if not clean_headings and clean_captions:
+        contextualized = f"{clean_captions[0]}\n{summary}"
+
+    resolved_table_sum = table_summary or (summary if content_type == "table_summary" else None)
+    resolved_image_sum = image_summary or (summary if content_type == "image_summary" else None)
+    resolved_pc = _merge_summaries_into_page_content(
+        summary,
+        image_summary=resolved_image_sum,
+        table_summary=resolved_table_sum,
+    )
+
+    num_tokens = GeminiTokenEstimator(max_tokens=max_tokens).count_tokens(contextualized)
+    meta = ChunkMetadata(
+        source_file=source_file or file_id,
+        page_numbers=sorted({int(p) for p in (page_numbers or []) if p is not None}),
+        headings=clean_headings,
+        captions=clean_captions,
+        num_tokens=num_tokens,
+        doc_items_count=1,
+        is_contextualized=bool(contextualized != (raw_text or summary)),
+        summary=summary,
+        section_path=" > ".join(clean_headings) if clean_headings else None,
+        docling_self_refs=list(docling_self_refs or []),
+        docling_parent_refs=list(docling_parent_refs or []),
+        docling_child_refs=list(docling_child_refs or []),
+        docling_labels=list(docling_labels or []),
+        content_type=content_type,
+        table_summary=resolved_table_sum,
+        image_summary=resolved_image_sum,
+        base64_uri=base64_uri,
+        extra=dict(extra_metadata or {}),
+    )
+    return ProcessedChunk(
+        chunk_id=f"{file_id}#chunk_{chunk_index:05d}",
+        index=chunk_index,
+        text=raw_text if (raw_text and raw_text.strip()) else summary,
+        contextualized_text=contextualized,
+        page_content=resolved_pc,
+        metadata=meta,
+    )
+
+
 def chunk_docling_document(
     dl_doc: DoclingDocument,
     chunker: Optional[HybridChunker] = None,
@@ -901,12 +1483,17 @@ def chunk_docling_document(
     extra_metadata: Optional[Dict[str, Any]] = None,
     max_tokens: int = DEFAULT_MAX_TOKENS,
     merge_peers: bool = True,
+    summarize_multimodal: bool = True,
+    multimodal_model: Optional[str] = None,
+    multimodal_fallback_model: Optional[str] = None,
+    multimodal_api_key: Optional[str] = None,
 ) -> List[ProcessedChunk]:
     """Execute structure-aware chunking on a DoclingDocument using HybridChunker.
 
     What:
         Applies HybridChunker to the document, extracts raw text and contextualized text
         (via chunker.contextualize(chunk)), extracts page provenance and heading breadcrumbs,
+        summarizes extracted tables and images through a low-level Google LLM into `page_content`,
         and constructs ProcessedChunk objects.
 
     Why:
@@ -921,6 +1508,20 @@ def chunk_docling_document(
     doc_name = getattr(dl_doc, "name", "document") or "document"
     file_id = Path(source_file).name if source_file else doc_name
 
+    # Index Docling tables & pictures by self_ref for multimodal extraction
+    table_by_ref: Dict[str, Any] = {}
+    for tbl_item in (getattr(dl_doc, "tables", None) or []):
+        t_ref = _extract_cref(getattr(tbl_item, "self_ref", None))
+        if t_ref:
+            table_by_ref[t_ref] = tbl_item
+
+    picture_by_ref: Dict[str, Any] = {}
+    for pic_item in (getattr(dl_doc, "pictures", None) or []):
+        p_ref = _extract_cref(getattr(pic_item, "self_ref", None))
+        if p_ref:
+            picture_by_ref[p_ref] = pic_item
+
+    seen_picture_refs: set[str] = set()
     chunks: List[ProcessedChunk] = []
     idx = chunk_index_offset
 
@@ -966,6 +1567,150 @@ def chunk_docling_document(
             item_rels = _extract_docling_item_relationships(doc_items)
             sorted_pages = sorted(list(page_set))
 
+            # 4b. Detect if chunk represents an extracted table or picture & run through low-level Google LLM
+            is_table_chunk = (
+                "table" in item_rels["labels"]
+                or any(ref in table_by_ref for ref in item_rels["self_refs"])
+            )
+            is_picture_chunk = (
+                "picture" in item_rels["labels"]
+                or any(ref in picture_by_ref for ref in item_rels["self_refs"])
+            )
+            for ref in item_rels["self_refs"]:
+                if ref in picture_by_ref:
+                    seen_picture_refs.add(ref)
+
+            chunk_content_type = "text"
+            chunk_summary: Optional[str] = None
+            chunk_page_content: Optional[str] = None
+            chunk_table_summary: Optional[str] = None
+            chunk_image_summary: Optional[str] = None
+            chunk_base64_uri: Optional[str] = None
+            has_non_mm_items = any(
+                lbl not in ("table", "picture") for lbl in item_rels["labels"]
+            )
+
+            if is_picture_chunk:
+                matched_pics = [
+                    picture_by_ref[ref] for ref in item_rels["self_refs"] if ref in picture_by_ref
+                ]
+                pic_img: Any = None
+                pic_caption: Optional[str] = captions[0] if captions else None
+                for p_obj in matched_pics:
+                    if pic_img is None:
+                        try:
+                            pic_img = p_obj.get_image(dl_doc)
+                        except Exception:
+                            pic_img = getattr(p_obj, "image", None)
+                    if not pic_caption:
+                        try:
+                            pic_caption = p_obj.caption_text(dl_doc) or None
+                        except Exception:
+                            pass
+                if (
+                    pic_img is None
+                    and source_file
+                    and Path(source_file).suffix.lower() in IMAGE_DOCUMENT_EXTENSIONS
+                    and Path(source_file).exists()
+                ):
+                    pic_img = source_file
+                chunk_base64_uri = _image_to_base64_uri(pic_img)
+
+                if summarize_multimodal:
+                    chunk_image_summary = summarize_image_with_low_level_llm(
+                        image=pic_img,
+                        caption=pic_caption,
+                        context=" > ".join(headings) if headings else None,
+                        description=raw_text or None,
+                        model=multimodal_model,
+                        fallback_model=multimodal_fallback_model,
+                        api_key=multimodal_api_key,
+                    )
+
+            if summarize_multimodal and is_table_chunk:
+                matched_tables = [
+                    table_by_ref[ref] for ref in item_rels["self_refs"] if ref in table_by_ref
+                ]
+                tbl_md_parts: List[str] = []
+                tbl_html: Optional[str] = None
+                tbl_caption: Optional[str] = captions[0] if captions else None
+                tbl_img: Any = None
+                for t_obj in matched_tables:
+                    try:
+                        md_val = t_obj.export_to_markdown(dl_doc)
+                        if md_val and md_val.strip():
+                            tbl_md_parts.append(md_val.strip())
+                    except Exception:
+                        pass
+                    if tbl_html is None:
+                        try:
+                            tbl_html = t_obj.export_to_html(dl_doc)
+                        except Exception:
+                            pass
+                    if not tbl_caption:
+                        try:
+                            tbl_caption = t_obj.caption_text(dl_doc) or None
+                        except Exception:
+                            pass
+                    if tbl_img is None:
+                        try:
+                            tbl_img = t_obj.get_image(dl_doc)
+                        except Exception:
+                            pass
+
+                effective_table_md = "\n\n".join(tbl_md_parts) if tbl_md_parts else raw_text
+                chunk_table_summary = summarize_table_with_low_level_llm(
+                    table_markdown=effective_table_md,
+                    table_html=tbl_html,
+                    caption=tbl_caption,
+                    context=" > ".join(headings) if headings else None,
+                    table_image=tbl_img,
+                    model=multimodal_model,
+                    fallback_model=multimodal_fallback_model,
+                    api_key=multimodal_api_key,
+                )
+                if effective_table_md and not has_non_mm_items:
+                    raw_text = effective_table_md
+
+            if chunk_image_summary or chunk_table_summary:
+                if chunk_table_summary and not chunk_image_summary and not has_non_mm_items:
+                    chunk_content_type = "table_summary"
+                    chunk_summary = chunk_table_summary
+                    base_pc = chunk_table_summary
+                elif chunk_image_summary and not chunk_table_summary and not has_non_mm_items:
+                    chunk_content_type = "image_summary"
+                    chunk_summary = chunk_image_summary
+                    base_pc = chunk_image_summary
+                    if not raw_text.strip():
+                        raw_text = chunk_image_summary
+                else:
+                    # Mixed chunk (e.g. text + table/image, or both image and table)
+                    if chunk_table_summary and not chunk_image_summary:
+                        chunk_content_type = "table_summary"
+                    elif chunk_image_summary and not chunk_table_summary:
+                        chunk_content_type = "image_summary"
+                    else:
+                        chunk_content_type = "table_summary" if is_table_chunk else "image_summary"
+                    base_pc = contextualized_text if has_non_mm_items else ""
+                    chunk_summary = _merge_summaries_into_page_content(
+                        None,
+                        image_summary=chunk_image_summary,
+                        table_summary=chunk_table_summary,
+                    )
+                    if not raw_text.strip():
+                        raw_text = chunk_summary
+
+                chunk_page_content = _merge_summaries_into_page_content(
+                    base_pc,
+                    image_summary=chunk_image_summary,
+                    table_summary=chunk_table_summary,
+                )
+                contextualized_text = (
+                    f"{' > '.join(headings)}\n{chunk_page_content}"
+                    if headings and not has_non_mm_items
+                    else chunk_page_content
+                )
+
             # 5. Token Count Estimation via GeminiTokenEstimator
             num_tokens = None
             if hasattr(chunker, "tokenizer") and hasattr(chunker.tokenizer, "count_tokens"):
@@ -984,11 +1729,16 @@ def chunk_docling_document(
                 num_tokens=num_tokens,
                 doc_items_count=doc_items_count,
                 is_contextualized=bool(contextualized_text != raw_text),
+                summary=chunk_summary,
                 section_path=" > ".join(headings) if headings else None,
                 docling_self_refs=item_rels["self_refs"],
                 docling_parent_refs=item_rels["parent_refs"],
                 docling_child_refs=item_rels["child_refs"],
                 docling_labels=item_rels["labels"],
+                content_type=chunk_content_type,
+                table_summary=chunk_table_summary,
+                image_summary=chunk_image_summary,
+                base64_uri=chunk_base64_uri,
                 extra=extra_metadata or {},
             )
 
@@ -999,10 +1749,111 @@ def chunk_docling_document(
                     index=idx,
                     text=raw_text,
                     contextualized_text=contextualized_text,
+                    page_content=chunk_page_content,
                     metadata=meta,
                 )
             )
             idx += 1
+
+        # 7. Extract Docling PictureItems skipped by HybridChunker (which omits picture-only nodes)
+        if summarize_multimodal:
+            is_img_source = bool(
+                source_file
+                and Path(source_file).suffix.lower() in IMAGE_DOCUMENT_EXTENSIONS
+                and Path(source_file).exists()
+            )
+            for pic_item in (getattr(dl_doc, "pictures", None) or []):
+                pic_ref = _extract_cref(getattr(pic_item, "self_ref", None))
+                if pic_ref and pic_ref in seen_picture_refs:
+                    continue
+
+                pic_img: Any = None
+                try:
+                    pic_img = pic_item.get_image(dl_doc)
+                except Exception:
+                    pic_img = getattr(pic_item, "image", None)
+                if pic_img is None and is_img_source:
+                    pic_img = source_file
+
+                pic_caption: Optional[str] = None
+                try:
+                    pic_caption = pic_item.caption_text(dl_doc) or None
+                except Exception:
+                    pass
+
+                pic_pages: List[int] = []
+                for p in (getattr(pic_item, "prov", None) or []):
+                    p_no = getattr(p, "page_no", None)
+                    if p_no is not None:
+                        pic_pages.append(int(p_no) + page_offset)
+
+                pic_annots: List[str] = []
+                try:
+                    raw_annots = pic_item.get_annotations()
+                    if raw_annots:
+                        pic_annots = [str(a) for a in raw_annots]
+                except Exception:
+                    pass
+
+                pic_rels = _extract_docling_item_relationships([pic_item])
+                pic_b64_uri = _image_to_base64_uri(pic_img)
+                pic_summary = summarize_image_with_low_level_llm(
+                    image=pic_img,
+                    caption=pic_caption,
+                    label=pic_rels["labels"][0] if pic_rels["labels"] else "picture",
+                    annotations=pic_annots,
+                    model=multimodal_model,
+                    fallback_model=multimodal_fallback_model,
+                    api_key=multimodal_api_key,
+                )
+                chunks.append(
+                    _build_multimodal_chunk(
+                        file_id=file_id,
+                        chunk_index=idx,
+                        summary=pic_summary,
+                        content_type="image_summary",
+                        raw_text=pic_summary,
+                        source_file=source_file or doc_name,
+                        page_numbers=pic_pages or [1 + page_offset],
+                        captions=[pic_caption] if pic_caption else [],
+                        docling_self_refs=pic_rels["self_refs"],
+                        docling_parent_refs=pic_rels["parent_refs"],
+                        docling_child_refs=pic_rels["child_refs"],
+                        docling_labels=pic_rels["labels"] or ["picture"],
+                        base64_uri=pic_b64_uri,
+                        extra_metadata=extra_metadata,
+                        max_tokens=max_tokens,
+                    )
+                )
+                idx += 1
+
+            # Fallback if a standalone image DoclingDocument yielded zero chunks
+            if not chunks and is_img_source:
+                img_b64_uri = _image_to_base64_uri(source_file)
+                img_summary = summarize_image_with_low_level_llm(
+                    image=source_file,
+                    caption=file_id,
+                    label="source_image",
+                    model=multimodal_model,
+                    fallback_model=multimodal_fallback_model,
+                    api_key=multimodal_api_key,
+                )
+                chunks.append(
+                    _build_multimodal_chunk(
+                        file_id=file_id,
+                        chunk_index=idx,
+                        summary=img_summary,
+                        content_type="image_summary",
+                        raw_text=img_summary,
+                        source_file=source_file or doc_name,
+                        page_numbers=[1 + page_offset],
+                        captions=[file_id],
+                        docling_labels=["picture"],
+                        base64_uri=img_b64_uri,
+                        extra_metadata=extra_metadata,
+                        max_tokens=max_tokens,
+                    )
+                )
 
         _link_chunk_relationships(chunks)
 
@@ -1036,6 +1887,11 @@ def stream_convert_and_chunk(
     converter: Optional[DocumentConverter] = None,
     chunker: Optional[HybridChunker] = None,
     extra_metadata: Optional[Dict[str, Any]] = None,
+    summarize_multimodal: bool = True,
+    multimodal_model: Optional[str] = None,
+    multimodal_fallback_model: Optional[str] = None,
+    multimodal_api_key: Optional[str] = None,
+    generate_picture_images: Optional[bool] = None,
 ) -> Iterator[ProcessedChunk]:
     """Streamingly convert and structure-chunk a document using parallel page batches.
 
@@ -1068,6 +1924,7 @@ def stream_convert_and_chunk(
         # 1. Resolve source path and type
         source_path: Optional[Path] = None
         is_pdf = False
+        is_image_source = False
         source_name = "document"
 
         if isinstance(source, (str, Path)):
@@ -1075,10 +1932,47 @@ def stream_convert_and_chunk(
             if p.exists() and p.is_file():
                 source_path = p
                 source_name = p.name
-                is_pdf = p.suffix.lower() == ".pdf"
+                ext = p.suffix.lower()
+                is_pdf = ext == ".pdf"
+                is_image_source = ext in IMAGE_DOCUMENT_EXTENSIONS
         elif isinstance(source, DocumentStream):
             source_name = source.name
-            is_pdf = source.name.lower().endswith(".pdf")
+            ext = Path(source.name).suffix.lower()
+            is_pdf = ext == ".pdf"
+            is_image_source = ext in IMAGE_DOCUMENT_EXTENSIONS
+
+        # 1b. Direct fast-path for standalone image documents: extract image and summarize via low-level Google LLM
+        if is_image_source and summarize_multimodal and converter is None:
+            raw_image_source: Any = source_path
+            if raw_image_source is None and isinstance(source, DocumentStream):
+                raw_bytes = source.stream.read()
+                if hasattr(source.stream, "seek"):
+                    source.stream.seek(0)
+                raw_image_source = raw_bytes
+            img_b64_uri = _image_to_base64_uri(raw_image_source)
+            img_summary = summarize_image_with_low_level_llm(
+                image=raw_image_source,
+                caption=source_name,
+                label="source_image",
+                model=multimodal_model,
+                fallback_model=multimodal_fallback_model,
+                api_key=multimodal_api_key,
+            )
+            yield _build_multimodal_chunk(
+                file_id=source_name,
+                chunk_index=0,
+                summary=img_summary,
+                content_type="image_summary",
+                raw_text=img_summary,
+                source_file=str(source_path) if source_path else source_name,
+                page_numbers=[1],
+                captions=[source_name],
+                docling_labels=["picture"],
+                base64_uri=img_b64_uri,
+                extra_metadata=extra_metadata,
+                max_tokens=max_tokens,
+            )
+            return
 
         # 2. Determine OCR necessity (skip OCR on digital PDFs)
         active_do_ocr = do_ocr
@@ -1087,6 +1981,11 @@ def stream_convert_and_chunk(
 
         # 3. Initialize Threaded Converter if not supplied
         if converter is None:
+            enable_pic_imgs = (
+                bool(generate_picture_images)
+                if generate_picture_images is not None
+                else bool(summarize_multimodal)
+            )
             pipeline_opts = build_threaded_pdf_options(
                 do_ocr=active_do_ocr,
                 layout_batch_size=layout_batch_size,
@@ -1094,7 +1993,7 @@ def stream_convert_and_chunk(
                 table_batch_size=table_batch_size,
                 document_timeout=document_timeout,
                 generate_page_images=False,
-                generate_picture_images=False,
+                generate_picture_images=enable_pic_imgs,
                 images_scale=1.0,
             )
             format_options = {
@@ -1170,6 +2069,10 @@ def stream_convert_and_chunk(
                 source_file=str(source_path) if source_path else source_name,
                 chunk_index_offset=chunk_idx,
                 extra_metadata=extra_metadata,
+                summarize_multimodal=summarize_multimodal,
+                multimodal_model=multimodal_model,
+                multimodal_fallback_model=multimodal_fallback_model,
+                multimodal_api_key=multimodal_api_key,
             )
 
             for chunk in batch_chunks:
@@ -1194,9 +2097,22 @@ def enrich_chunks_with_contextual_metadata(
     """Extract high-signal educational/neuroscience metadata and prepend headers before embedding."""
     if not chunks:
         return []
-    from app.ingestion.metadata_optimizer import batch_extract_and_prepend_chunks
+    from app.ingestion.metadata_optimizer import (
+        batch_extract_and_prepend_chunks,
+        format_prepended_chunk_text,
+    )
 
-    return list(
+    # Preserve pre-generated LLM summaries for image/table chunks so heuristic tagging does not overwrite them
+    preserved_multimodal_summaries: Dict[str, str] = {}
+    for ch in chunks:
+        if (
+            ch.metadata.content_type in ("image_summary", "table_summary")
+            and ch.metadata.summary
+            and ch.metadata.summary.strip()
+        ):
+            preserved_multimodal_summaries[ch.chunk_id] = ch.metadata.summary.strip()
+
+    enriched = list(
         batch_extract_and_prepend_chunks(
             chunks=chunks,
             document_title=document_title,
@@ -1207,6 +2123,42 @@ def enrich_chunks_with_contextual_metadata(
             fallback_model=tagging_fallback_model,
         )
     )
+
+    for ch in enriched:
+        if ch.chunk_id in preserved_multimodal_summaries:
+            mm_summary = preserved_multimodal_summaries[ch.chunk_id]
+            ch.metadata.summary = mm_summary
+            ch.page_content = _merge_summaries_into_page_content(
+                mm_summary,
+                image_summary=ch.metadata.image_summary,
+                table_summary=ch.metadata.table_summary,
+            )
+            if enable_prepending:
+                ch.prepended_text = format_prepended_chunk_text(
+                    chunk_text=ch.page_content,
+                    headings=ch.metadata.headings or ch.metadata.captions or None,
+                    domain_terminology=ch.metadata.domain_terminology,
+                    summary=None,  # mm_summary already contains the full explanation & summary
+                )
+                if "\n\n" in ch.prepended_text:
+                    ch.metadata.prepended_metadata_header = ch.prepended_text.split("\n\n", 1)[0]
+                else:
+                    ch.metadata.prepended_metadata_header = None
+        elif ch.metadata.image_summary or ch.metadata.table_summary:
+            if enable_prepending and ch.prepended_text:
+                ch.prepended_text = _merge_summaries_into_page_content(
+                    ch.prepended_text,
+                    image_summary=ch.metadata.image_summary,
+                    table_summary=ch.metadata.table_summary,
+                )
+            base_pc = ch.page_content or ch.prepended_text or ch.contextualized_text or ch.text
+            ch.page_content = _merge_summaries_into_page_content(
+                base_pc,
+                image_summary=ch.metadata.image_summary,
+                table_summary=ch.metadata.table_summary,
+            )
+
+    return enriched
 
 
 def chunk_text(
@@ -1353,6 +2305,144 @@ def chunk_text(
     return chunks
 
 
+def _summarize_multimodal_document_elements(
+    doc: MultimodalDocument,
+    start_index: int = 0,
+    extra_metadata: Optional[Dict[str, Any]] = None,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
+    include_images: bool = True,
+    include_tables: bool = True,
+    multimodal_model: Optional[str] = None,
+    multimodal_fallback_model: Optional[str] = None,
+    multimodal_api_key: Optional[str] = None,
+) -> List[ProcessedChunk]:
+    """Extract images and/or tables from a MultimodalDocument and summarize via low-level Google LLM."""
+    mm_chunks: List[ProcessedChunk] = []
+    idx = start_index
+    file_id = doc.file_name or "document"
+    source_file = doc.file_path or doc.file_name
+    ext = (doc.file_extension or "").lower()
+
+    if include_images:
+        if doc.images:
+            for img in doc.images:
+                img_source: Any = img.image or img.base64_uri or img.saved_path
+                if img_source is None and ext in IMAGE_DOCUMENT_EXTENSIONS and doc.file_path and Path(doc.file_path).exists():
+                    img_source = doc.file_path
+                img_b64_uri = getattr(img, "base64_uri", None) or _image_to_base64_uri(img_source)
+                img_summary = summarize_image_with_low_level_llm(
+                    image=img_source,
+                    caption=img.caption,
+                    label=img.label,
+                    annotations=img.annotations,
+                    description=img.description,
+                    model=multimodal_model,
+                    fallback_model=multimodal_fallback_model,
+                    api_key=multimodal_api_key,
+                )
+                mm_chunks.append(
+                    _build_multimodal_chunk(
+                        file_id=file_id,
+                        chunk_index=idx,
+                        summary=img_summary,
+                        content_type="image_summary",
+                        raw_text=img_summary,
+                        source_file=source_file,
+                        page_numbers=[img.page_no] if img.page_no else [1],
+                        captions=[img.caption] if img.caption else [],
+                        docling_labels=[img.label or "picture"],
+                        base64_uri=img_b64_uri,
+                        extra_metadata=extra_metadata,
+                        max_tokens=max_tokens,
+                    )
+                )
+                idx += 1
+        elif ext in IMAGE_DOCUMENT_EXTENSIONS and doc.file_path and Path(doc.file_path).exists():
+            img_b64_uri = _image_to_base64_uri(doc.file_path)
+            img_summary = summarize_image_with_low_level_llm(
+                image=doc.file_path,
+                caption=file_id,
+                label="source_image",
+                model=multimodal_model,
+                fallback_model=multimodal_fallback_model,
+                api_key=multimodal_api_key,
+            )
+            mm_chunks.append(
+                _build_multimodal_chunk(
+                    file_id=file_id,
+                    chunk_index=idx,
+                    summary=img_summary,
+                    content_type="image_summary",
+                    raw_text=img_summary,
+                    source_file=source_file,
+                    page_numbers=[1],
+                    captions=[file_id],
+                    docling_labels=["picture"],
+                    base64_uri=img_b64_uri,
+                    extra_metadata=extra_metadata,
+                    max_tokens=max_tokens,
+                )
+            )
+            idx += 1
+
+    if include_tables:
+        if doc.tables:
+            for tbl in doc.tables:
+                tbl_summary = summarize_table_with_low_level_llm(
+                    table_markdown=tbl.markdown,
+                    table_html=tbl.html,
+                    data_rows=tbl.data_rows,
+                    caption=tbl.caption,
+                    table_image=tbl.table_image,
+                    model=multimodal_model,
+                    fallback_model=multimodal_fallback_model,
+                    api_key=multimodal_api_key,
+                )
+                mm_chunks.append(
+                    _build_multimodal_chunk(
+                        file_id=file_id,
+                        chunk_index=idx,
+                        summary=tbl_summary,
+                        content_type="table_summary",
+                        raw_text=tbl.markdown or tbl_summary,
+                        source_file=source_file,
+                        page_numbers=[tbl.page_no] if tbl.page_no else [1],
+                        captions=[tbl.caption] if tbl.caption else [],
+                        docling_labels=["table"],
+                        extra_metadata=extra_metadata,
+                        max_tokens=max_tokens,
+                    )
+                )
+                idx += 1
+        elif ext in TABLE_DOCUMENT_EXTENSIONS and (doc.markdown_content or doc.plain_text):
+            raw_tbl = doc.markdown_content or doc.plain_text
+            tbl_summary = summarize_table_with_low_level_llm(
+                table_markdown=raw_tbl,
+                caption=file_id,
+                model=multimodal_model,
+                fallback_model=multimodal_fallback_model,
+                api_key=multimodal_api_key,
+            )
+            mm_chunks.append(
+                _build_multimodal_chunk(
+                    file_id=file_id,
+                    chunk_index=idx,
+                    summary=tbl_summary,
+                    content_type="table_summary",
+                    raw_text=raw_tbl,
+                    source_file=source_file,
+                    page_numbers=[1],
+                    captions=[file_id],
+                    docling_labels=["table"],
+                    extra_metadata=extra_metadata,
+                    max_tokens=max_tokens,
+                )
+            )
+            idx += 1
+
+    return mm_chunks
+
+
 def chunk_document(
     document: Union[MultimodalDocument, DoclingDocument, str, Path, io.BytesIO, DocumentStream],
     max_tokens: int = DEFAULT_MAX_TOKENS,
@@ -1371,6 +2461,10 @@ def chunk_document(
     enable_prepending: bool = True,
     tagging_model: Optional[str] = None,
     tagging_fallback_model: Optional[str] = None,
+    summarize_multimodal: bool = True,
+    multimodal_model: Optional[str] = None,
+    multimodal_fallback_model: Optional[str] = None,
+    multimodal_api_key: Optional[str] = None,
 ) -> List[ProcessedChunk]:
     """Execute production-level structure-aware document chunking using Docling HybridChunker.
 
@@ -1424,6 +2518,10 @@ def chunk_document(
                 combined_meta.update(extra_metadata)
             doc_level_meta = combined_meta
 
+            ext = (document.file_extension or "").lower()
+            is_image_doc = ext in IMAGE_DOCUMENT_EXTENSIONS
+            is_table_doc = ext in TABLE_DOCUMENT_EXTENSIONS
+
             if document.raw_document is not None:
                 chunks = chunk_docling_document(
                     dl_doc=document.raw_document,
@@ -1433,20 +2531,65 @@ def chunk_document(
                     extra_metadata=combined_meta,
                     max_tokens=max_tokens,
                     merge_peers=merge_peers,
+                    summarize_multimodal=summarize_multimodal,
+                    multimodal_model=multimodal_model,
+                    multimodal_fallback_model=multimodal_fallback_model,
+                    multimodal_api_key=multimodal_api_key,
                 )
+                # Ensure standalone image MultimodalDocuments with no PictureItem in raw_document still emit an image_summary chunk
+                has_image_chunk = any(c.metadata.content_type == "image_summary" for c in chunks)
+                if summarize_multimodal and not has_image_chunk and (is_image_doc or not chunks):
+                    chunks.extend(
+                        _summarize_multimodal_document_elements(
+                            doc=document,
+                            start_index=len(chunks),
+                            extra_metadata=combined_meta,
+                            max_tokens=max_tokens,
+                            include_images=True,
+                            include_tables=not chunks,
+                            multimodal_model=multimodal_model,
+                            multimodal_fallback_model=multimodal_fallback_model,
+                            multimodal_api_key=multimodal_api_key,
+                        )
+                    )
             elif document.markdown_content or document.plain_text:
-                # Direct text chunking for plain text/unstructured documents
-                text_to_chunk = document.markdown_content or document.plain_text
-                chunks = chunk_text(
-                    text=text_to_chunk,
-                    max_tokens=max_tokens,
-                    source_file=document.file_path or document.file_name,
-                    extra_metadata=combined_meta,
-                    enable_metadata_optimization=False,
-                )
+                if summarize_multimodal and (is_image_doc or is_table_doc):
+                    chunks = _summarize_multimodal_document_elements(
+                        doc=document,
+                        start_index=0,
+                        extra_metadata=combined_meta,
+                        max_tokens=max_tokens,
+                        include_images=is_image_doc,
+                        include_tables=is_table_doc,
+                        multimodal_model=multimodal_model,
+                        multimodal_fallback_model=multimodal_fallback_model,
+                        multimodal_api_key=multimodal_api_key,
+                    )
+                else:
+                    # Direct text chunking for plain text/unstructured documents
+                    text_to_chunk = document.markdown_content or document.plain_text
+                    chunks = chunk_text(
+                        text=text_to_chunk,
+                        max_tokens=max_tokens,
+                        source_file=document.file_path or document.file_name,
+                        extra_metadata=combined_meta,
+                        enable_metadata_optimization=False,
+                    )
             else:
-                # If raw_document was not retained, re-stream via file_path
-                if document.file_path and Path(document.file_path).exists():
+                if summarize_multimodal and (document.images or document.tables or is_image_doc):
+                    chunks = _summarize_multimodal_document_elements(
+                        doc=document,
+                        start_index=0,
+                        extra_metadata=combined_meta,
+                        max_tokens=max_tokens,
+                        include_images=True,
+                        include_tables=True,
+                        multimodal_model=multimodal_model,
+                        multimodal_fallback_model=multimodal_fallback_model,
+                        multimodal_api_key=multimodal_api_key,
+                    )
+                elif document.file_path and Path(document.file_path).exists():
+                    # If raw_document was not retained, re-stream via file_path
                     chunks = list(
                         stream_convert_and_chunk(
                             source=document.file_path,
@@ -1461,6 +2604,10 @@ def chunk_document(
                             document_timeout=document_timeout,
                             chunker=chunker,
                             extra_metadata=combined_meta,
+                            summarize_multimodal=summarize_multimodal,
+                            multimodal_model=multimodal_model,
+                            multimodal_fallback_model=multimodal_fallback_model,
+                            multimodal_api_key=multimodal_api_key,
                         )
                     )
                 else:
@@ -1484,6 +2631,10 @@ def chunk_document(
                 extra_metadata=extra_metadata,
                 max_tokens=max_tokens,
                 merge_peers=merge_peers,
+                summarize_multimodal=summarize_multimodal,
+                multimodal_model=multimodal_model,
+                multimodal_fallback_model=multimodal_fallback_model,
+                multimodal_api_key=multimodal_api_key,
             )
 
         # 3. File path, URL, DocumentStream, or BytesIO -> decoupled streaming pipeline
@@ -1508,6 +2659,10 @@ def chunk_document(
                     document_timeout=document_timeout,
                     chunker=chunker,
                     extra_metadata=extra_metadata,
+                    summarize_multimodal=summarize_multimodal,
+                    multimodal_model=multimodal_model,
+                    multimodal_fallback_model=multimodal_fallback_model,
+                    multimodal_api_key=multimodal_api_key,
                 )
             )
 
@@ -1564,6 +2719,10 @@ def stream_chunks(
     enable_prepending: bool = True,
     tagging_model: Optional[str] = None,
     tagging_fallback_model: Optional[str] = None,
+    summarize_multimodal: bool = True,
+    multimodal_model: Optional[str] = None,
+    multimodal_fallback_model: Optional[str] = None,
+    multimodal_api_key: Optional[str] = None,
 ) -> Iterator[ProcessedChunk]:
     """Streamingly yield ProcessedChunk instances in real-time as page batches convert."""
     if isinstance(document, (MultimodalDocument, DoclingDocument)):
@@ -1578,6 +2737,10 @@ def stream_chunks(
             enable_prepending=enable_prepending,
             tagging_model=tagging_model,
             tagging_fallback_model=tagging_fallback_model,
+            summarize_multimodal=summarize_multimodal,
+            multimodal_model=multimodal_model,
+            multimodal_fallback_model=multimodal_fallback_model,
+            multimodal_api_key=multimodal_api_key,
         ):
             yield chunk
     else:
@@ -1594,9 +2757,13 @@ def stream_chunks(
             table_batch_size=table_batch_size,
             document_timeout=document_timeout,
             extra_metadata=extra_metadata,
+            summarize_multimodal=summarize_multimodal,
+            multimodal_model=multimodal_model,
+            multimodal_fallback_model=multimodal_fallback_model,
+            multimodal_api_key=multimodal_api_key,
         ):
             if enable_metadata_optimization:
-                enrich_chunks_with_contextual_metadata(
+                chunk = enrich_chunks_with_contextual_metadata(
                     chunks=[chunk],
                     document_title=doc_title,
                     document_metadata=extra_metadata,
@@ -1604,7 +2771,7 @@ def stream_chunks(
                     enable_prepending=enable_prepending,
                     tagging_model=tagging_model,
                     tagging_fallback_model=tagging_fallback_model,
-                )
+                )[0]
             yield chunk
 
 

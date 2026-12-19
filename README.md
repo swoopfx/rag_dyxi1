@@ -27,6 +27,7 @@ A production-grade Retrieval-Augmented Generation (RAG) ingestion and retrieval 
 - [Ingestion Data Layers Specification](file:///c:/llm/RAG/docs/INGESTION_DATA_LAYERS.md) — Canonical field definitions for Layer 1 (Semantic), Layer 2 (Structured), Layer 3 (Traceability), Qdrant/Weaviate/MySQL storage mapping, and collapsed duplicate fields.
 - [Architecture, Schema & Script Reference](file:///c:/llm/RAG/docs/ARCHITECTURE_AND_TRACEABILITY.md) — Complete system design, ERD, deterministic key contracts, Qdrant payload indexes & Weaviate properties, all runnable ingestion/wiping/database/index targeting scripts, and programmatic APIs.
 - [Traceability & Query Retrieval Contract](file:///c:/llm/RAG/docs/TRACEABILITY_AND_QUERY_RETRIEVAL.md) — Dual-store MySQL $\leftrightarrow$ Qdrant/Weaviate contract, future `LLMQuery` router integration (`metadata_filters` + `semantic_query`), and targeted wipe/collection/database recipes.
+- [Vector Collection Initialization Guide](file:///c:/llm/RAG/docs/VECTOR_COLLECTION_INITIALIZATION.md) — CLI flags, `.env` defaults, interactive setup, JSON output, and Python API reference for `scripts/init_vector_collection.py` (Qdrant, Weaviate, or both).
 
 ---
 

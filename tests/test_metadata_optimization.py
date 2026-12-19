@@ -517,7 +517,7 @@ def test_processor_embed_step_payload_references():
     assert "Working Memory" in payload["cognitive_domains"]
     assert "Inhibitory Control" in payload["cognitive_domains"]
     assert isinstance(payload["entities"], list)
-    assert "evidence_source" in payload
+    assert all(v is not None for v in payload.values())  # None fields stripped for Qdrant/Weaviate parity
     assert payload["is_deprecated"] is False
     assert "raw_text" in payload
     assert payload["prepended_metadata_header"] is not None
@@ -605,7 +605,7 @@ def test_multimodal_elements_inherit_metadata_and_prepend():
         assert "Autism" in doc_item.metadata["neurotypes"]
         assert doc_item.metadata["age_band"] == "2-6"
         assert "raw_text" in doc_item.metadata
-        assert "evidence_source" in doc_item.metadata
+        assert all(v is not None for v in doc_item.metadata.values())
         assert "structured_metadata" not in doc_item.metadata
         assert doc_item.metadata["prepended_metadata_header"] is not None
         assert doc_item.metadata["prepended_metadata_header"].startswith("[Semantic Context |")

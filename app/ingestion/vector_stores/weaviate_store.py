@@ -30,10 +30,10 @@ from app.ingestion.vector_stores.base import (
     ARRAY_METADATA_KEYS,
     BM25Hit,
     BaseVectorStoreManager,
+    build_canonical_vector_payload,
     combine_filter_params,
     logfire_span,
     resolve_embeddings_adapter,
-    sanitize_weaviate_properties,
     to_valid_uuid,
 )
 from app.services.retreival.embeddings import (
@@ -86,6 +86,20 @@ def _build_default_weaviate_properties(text_key: str = DEFAULT_WEAVIATE_TEXT_KEY
         # Layer 1 provenance & Layer 2 BM25 full-text searchable fields
         Property(
             name="summary",
+            data_type=DataType.TEXT,
+            tokenization=Tokenization.WORD,
+            index_filterable=True,
+            index_searchable=True,
+        ),
+        Property(
+            name="table_summary",
+            data_type=DataType.TEXT,
+            tokenization=Tokenization.WORD,
+            index_filterable=True,
+            index_searchable=True,
+        ),
+        Property(
+            name="image_summary",
             data_type=DataType.TEXT,
             tokenization=Tokenization.WORD,
             index_filterable=True,
@@ -205,10 +219,16 @@ def _build_default_weaviate_properties(text_key: str = DEFAULT_WEAVIATE_TEXT_KEY
             index_searchable=False,
         ),
         Property(
+            name="source_folder",
+            data_type=DataType.TEXT,
+            tokenization=Tokenization.FIELD,
+            index_filterable=True,
+            index_searchable=True,
+        ),
+        Property(
             name="page_numbers",
             data_type=DataType.INT_ARRAY,
             index_filterable=True,
-            index_range_filters=True,
             index_searchable=False,
         ),
         Property(
@@ -336,6 +356,12 @@ def _build_default_weaviate_properties(text_key: str = DEFAULT_WEAVIATE_TEXT_KEY
             index_searchable=False,
         ),
         Property(
+            name="base64_uri",
+            data_type=DataType.TEXT,
+            index_filterable=False,
+            index_searchable=False,
+        ),
+        Property(
             name="latex",
             data_type=DataType.TEXT,
             tokenization=Tokenization.WORD,
@@ -430,9 +456,13 @@ class TopLevelWeaviateVectorStore(WeaviateVectorStore):
                         "At least one of the texts is None. Please remove it before "
                         "calling .from_texts or .add_texts."
                     )
-                props: Dict[str, Any] = {self._text_key: text}
-                if metadatas is not None and i < len(metadatas) and metadatas[i]:
-                    props.update(sanitize_weaviate_properties(metadatas[i]))
+                raw_meta = metadatas[i] if (metadatas is not None and i < len(metadatas)) else None
+                props = build_canonical_vector_payload(
+                    raw_meta,
+                    content_text=text,
+                    content_key=self._text_key,
+                    drop_none=True,
+                )
 
                 _id = to_valid_uuid(explicit_ids[i]) if explicit_ids is not None else to_valid_uuid(None)
                 batch.add_object(
@@ -744,19 +774,39 @@ def ensure_weaviate_collection(
                     f"Creating Weaviate collection '{target_col}' (BYO vectors dim={vector_size}, "
                     f"distance={resolved_distance})..."
                 )
-                client.collections.create(
-                    name=target_col,
-                    vector_config=Configure.Vectors.self_provided(
-                        vector_index_config=Configure.VectorIndex.hnsw(
-                            distance_metric=resolved_distance,
+                inverted_cfg = Configure.inverted_index(bm25_b=0.75, bm25_k1=1.2)
+                try:
+                    client.collections.create(
+                        name=target_col,
+                        vector_config=Configure.Vectors.self_provided(
+                            vector_index_config=Configure.VectorIndex.hnsw(
+                                distance_metric=resolved_distance,
+                            )
+                        ),
+                        inverted_index_config=inverted_cfg,
+                        properties=properties,
+                    )
+                except Exception as create_err:
+                    err_str = str(create_err).lower()
+                    if (
+                        "hfresh" in err_str
+                        and hasattr(Configure.VectorIndex, "hfresh")
+                    ):
+                        logger.info(
+                            f"Cluster requires 'hfresh' vector index; creating '{target_col}' with HFresh..."
                         )
-                    ),
-                    inverted_index_config=Configure.inverted_index(
-                        bm25_b=0.75,
-                        bm25_k1=1.2,
-                    ),
-                    properties=properties,
-                )
+                        client.collections.create(
+                            name=target_col,
+                            vector_config=Configure.Vectors.self_provided(
+                                vector_index_config=Configure.VectorIndex.hfresh(
+                                    distance_metric=resolved_distance,
+                                )
+                            ),
+                            inverted_index_config=inverted_cfg,
+                            properties=properties,
+                        )
+                    else:
+                        raise
             else:
                 # Ensure any newly added 3-layer properties exist on pre-existing collections
                 col = client.collections.get(target_col)

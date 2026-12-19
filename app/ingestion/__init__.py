@@ -13,6 +13,7 @@ __all__ = [
     "LangChainIngestionWorkflow",
     "MySQLMetadataManager",
     "BaseVectorStoreManager",
+    "DualVectorStoreManager",
     "QdrantVectorStoreManager",
     "WeaviateVectorStoreManager",
     "TopLevelQdrantVectorStore",

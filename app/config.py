@@ -27,16 +27,16 @@ class Settings:
     JUDGE_GROQ = os.getenv("JUDGE_GROQ")
 
     # --- 2. Vector Database Selector & Settings ---
-    VECTOR_DB_PROVIDER = os.getenv("VECTOR_DB_PROVIDER", "qdrant").strip().lower() or "qdrant"
+    VECTOR_DB_PROVIDER = os.getenv("VECTOR_DB_PROVIDER", "both").strip().lower() or "both"
     _INITIAL_VECTOR_DB_PROVIDER = VECTOR_DB_PROVIDER
 
     def get_vector_db_provider(self) -> str:
-        """Resolve the active vector DB provider ('qdrant' or 'weaviate') from settings or env."""
+        """Resolve the active vector DB provider ('qdrant', 'weaviate', or 'both') from settings or env."""
         if self.VECTOR_DB_PROVIDER != self._INITIAL_VECTOR_DB_PROVIDER:
             raw = self.VECTOR_DB_PROVIDER
         else:
             raw = os.getenv("VECTOR_DB_PROVIDER", self.VECTOR_DB_PROVIDER)
-        return (str(raw or "qdrant").strip().lower() or "qdrant")
+        return (str(raw or "both").strip().lower() or "both")
 
     # --- 2a. Qdrant Vector DB Settings ---
     QDRANT_API_KEY = os.getenv("QDRANT_API_KEY")
@@ -78,7 +78,7 @@ class Settings:
     # --- 5. Embedding & Model Configuration ---
     PRIMARY_EMBEDDING_MODEL = os.getenv("PRIMARY_EMBEDDING_MODEL", "gemini-embedding-2")
     FALLBACK_EMBEDDING_MODEL = os.getenv("FALLBACK_EMBEDDING_MODEL", "jina-embeddings-v4")
-    EMBEDDING_DIMENSION = int(os.getenv("EMBEDDING_DIMENSION", "768"))
+    EMBEDDING_DIMENSION = int(os.getenv("EMBEDDING_DIMENSION", "1024"))
     EMBEDDING_RPM_LIMIT = int(os.getenv("EMBEDDING_RPM_LIMIT", "600"))
     EMBEDDING_BATCH_SIZE = int(os.getenv("EMBEDDING_BATCH_SIZE", "32"))
     USE_FALLOUT_MODEL = os.getenv("USE_FALLOUT_MODEL", "false").lower() in ("true", "1", "yes")
