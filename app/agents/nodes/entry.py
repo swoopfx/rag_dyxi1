@@ -144,6 +144,7 @@ class EntryPoint:
         *,
         backend_url: Optional[str] = None,
         profile_endpoint: Optional[str] = None,
+        evaluation_endpoint: Optional[str] = None,
         http_client: Optional[httpx.Client] = None,
         request_timeout_seconds: float = 10.0,
         strict_profile_fetch: bool = False,
@@ -166,6 +167,8 @@ class EntryPoint:
             backend_url: Base URL of the backend service (defaults to `settings.BACKEND_URL`).
             profile_endpoint: Profile endpoint URL or path template (defaults to
                 `settings.USER_PROFILE_ENDPOINT`).
+            evaluation_endpoint: Evaluation endpoint URL or path template (defaults to
+                `settings.USER_EVALUATIONS_ENDPOINT`).
             http_client: Optional pre-configured `httpx.Client` (useful for pooling or tests).
             request_timeout_seconds: HTTP timeout applied when `EntryPoint` creates its own client.
             strict_profile_fetch: When True, raise on missing endpoint configuration or HTTP/schema
@@ -186,6 +189,11 @@ class EntryPoint:
             profile_endpoint
             if profile_endpoint is not None
             else getattr(settings, "USER_PROFILE_ENDPOINT", "/users/{user_id}/profile")
+        )
+        self.evaluation_endpoint = (
+            evaluation_endpoint
+            if evaluation_endpoint is not None
+            else getattr(settings, "USER_EVALUATIONS_ENDPOINT", "/users/{user_id}/evaluations")
         )
         self.http_client = http_client
         self.request_timeout_seconds = float(request_timeout_seconds)
@@ -249,6 +257,20 @@ class EntryPoint:
             user_id=user_id,
             backend_url=self.backend_url,
             endpoint=self.profile_endpoint,
+        )
+
+    def _resolve_evaluation_url(self, user_id: Optional[str]) -> Optional[str]:
+        """Resolve the user evaluations endpoint URL from `app.config.settings`.
+
+        What: Delegates to `settings.get_user_evaluations_url()` combining
+            `self.backend_url`, `self.evaluation_endpoint`, and `user_id`.
+        Who: Called by `EntryPoint.retrieve_evaluation` when fetching active
+            (non-deprecated) evaluation records for a user.
+        """
+        return settings.get_user_evaluations_url(
+            user_id=user_id,
+            backend_url=self.backend_url,
+            endpoint=self.evaluation_endpoint,
         )
 
     @staticmethod
@@ -450,29 +472,188 @@ class EntryPoint:
             )
         return None
 
+    def _fetch_json(
+        self,
+        url: str,
+        headers: Mapping[str, str],
+        *,
+        params: Optional[Mapping[str, Any]] = None,
+    ) -> Any:
+        """Perform an HTTP GET request and return parsed JSON.
+
+        What: Uses the injected `self.http_client` or a short-lived `httpx.Client`
+            to execute a GET request with optional query params and raises on HTTP errors.
+        Who: Shared helper called by `EntryPoint._fetch_profile_json` and
+            `EntryPoint.retrieve_evaluation`.
+        """
+        if self.http_client is not None:
+            response = self.http_client.get(url, headers=headers, params=params)
+            response.raise_for_status()
+            return response.json()
+
+        with httpx.Client(timeout=self.request_timeout_seconds) as client:
+            response = client.get(url, headers=headers, params=params)
+            response.raise_for_status()
+            return response.json()
+
     def _fetch_profile_json(self, url: str, headers: Mapping[str, str]) -> Mapping[str, Any]:
         """Perform an HTTP GET request to fetch the user's JSON profile payload.
 
-        What: Uses the injected `self.http_client` or a short-lived `httpx.Client`
-            to call `url` with auth headers, checks status, and ensures a JSON object.
+        What: Calls `_fetch_json` and validates that the returned payload is a JSON object.
         Who: Called by `EntryPoint.retrieve_user_profile` to communicate with the
             backend profile service.
         """
-        if self.http_client is not None:
-            response = self.http_client.get(url, headers=headers)
-            response.raise_for_status()
-            payload = response.json()
-        else:
-            with httpx.Client(timeout=self.request_timeout_seconds) as client:
-                response = client.get(url, headers=headers)
-                response.raise_for_status()
-                payload = response.json()
-
+        payload = self._fetch_json(url, headers)
         if not isinstance(payload, Mapping):
             raise ValueError(
                 f"Expected JSON object from user profile endpoint, got {type(payload).__name__}."
             )
         return payload
+
+    @staticmethod
+    def _is_record_deprecated(record: Mapping[str, Any]) -> bool:
+        """Determine whether a database/API evaluation record is marked deprecated.
+
+        What: Checks common deprecation keys (`is_deprecated`, `_is_deprecated`,
+            `is_deprecacted`, `_is_deprecacted`, `deprecated`) and normalizes booleans/strings.
+        Who: Called by `EntryPoint.retrieve_evaluation` to retain only records where
+            deprecation is False.
+        """
+        for key in (
+            "is_deprecated",
+            "_is_deprecated",
+            "is_deprecacted",
+            "_is_deprecacted",
+            "deprecated",
+        ):
+            if key in record and record[key] is not None:
+                val = record[key]
+                if isinstance(val, bool):
+                    return val
+                if isinstance(val, (int, float)):
+                    return bool(val)
+                return str(val).strip().lower() in {"true", "1", "yes"}
+        return False
+
+    @staticmethod
+    def _extract_evaluation_records(payload: Any) -> List[Any]:
+        """Extract raw evaluation records from an API list or envelope dictionary.
+
+        What: Accepts a top-level list or inspects `'evaluations'`,
+            `'active_evaluations'`, `'data'`, `'items'`, `'results'`, and `'records'`.
+        Who: Called by `EntryPoint.retrieve_evaluation` before filtering and
+            normalizing evaluation strings.
+        """
+        if isinstance(payload, list):
+            return payload
+        if isinstance(payload, Mapping):
+            for key in (
+                "evaluations",
+                "active_evaluations",
+                "data",
+                "items",
+                "results",
+                "records",
+            ):
+                candidate = payload.get(key)
+                if isinstance(candidate, Sequence) and not isinstance(candidate, (str, bytes)):
+                    return list(candidate)
+            if any(
+                k in payload
+                for k in ("evaluation", "evaluation_text", "content", "summary", "description", "text", "title")
+            ):
+                return [payload]
+        return []
+
+    def retrieve_evaluation(
+        self,
+        user_id_or_state: Optional[Union[str, EntryPointState, Mapping[str, Any]]] = None,
+        config: Optional[RunnableConfig] = None,
+        *,
+        user_id: Optional[str] = None,
+        uuid: Optional[str] = None,
+        jwt_token: Optional[str] = None,
+        raise_on_error: Optional[bool] = None,
+    ) -> List[str]:
+        """Retrieve non-deprecated evaluation strings for a user from the configured endpoint.
+
+        What: Resolves `user_id`/`uuid` (from direct arguments or `EntryPointState`),
+            extracts `jwt_token` from `RunnableConfig['configurable']`, queries the
+            evaluations endpoint configured via `settings.USER_EVALUATIONS_ENDPOINT`,
+            filters out deprecated records (`is_deprecated` / `_is_deprecacted` is False),
+            and returns a list of clean evaluation strings.
+        Who: Called on `EntryPoint` by downstream agents, profile-hydration flows,
+            or callers needing active database evaluations for a specific user.
+        """
+        state_uid: Optional[str] = None
+        state_token: Optional[str] = None
+        if isinstance(user_id_or_state, str):
+            state_uid = user_id_or_state.strip() or None
+        elif isinstance(user_id_or_state, (EntryPointState, Mapping)):
+            coerced = self._coerce_state(user_id_or_state)
+            state_uid = coerced.user_id or (coerced.user_state.uuid if coerced.user_state else None)
+            state_token = coerced.auth_token
+
+        target_uid = (user_id or uuid or state_uid or "").strip() or None
+        resolved_token = self._extract_jwt_token(config, fallback_token=jwt_token or state_token)
+        url = self._resolve_evaluation_url(target_uid)
+
+        strict_mode = self.strict_profile_fetch if raise_on_error is None else bool(raise_on_error)
+
+        with _logfire_span("entry_point.retrieve_evaluation", user_id=target_uid, url=url):
+            if not url:
+                msg = "Evaluations endpoint not configured (set BACKEND_URL and USER_EVALUATIONS_ENDPOINT)."
+                if strict_mode:
+                    raise ValueError(msg)
+                logger.warning(f"{msg} Returning empty evaluations list.")
+                return []
+
+            headers: Dict[str, str] = {"Accept": "application/json"}
+            if resolved_token:
+                headers["Authorization"] = f"Bearer {resolved_token}"
+
+            # Pass query filters when the endpoint template does not embed {user_id}/{uuid}.
+            endpoint_template = (self.evaluation_endpoint or "").strip()
+            params: Optional[Dict[str, Any]] = None
+            if "{user_id}" not in endpoint_template and "{uuid}" not in endpoint_template:
+                params = {"is_deprecated": "false"}
+                if target_uid:
+                    params["user_id"] = target_uid
+
+            try:
+                payload = self._fetch_json(url, headers, params=params)
+                records = self._extract_evaluation_records(payload)
+
+                active_records: List[Any] = []
+                for item in records:
+                    if isinstance(item, Mapping):
+                        # Filter by user_id/user_uuid if present on the record, and keep only non-deprecated items.
+                        record_uid = item.get("user_id") or item.get("user_uuid")
+                        if target_uid and record_uid is not None and str(record_uid).strip() != target_uid:
+                            continue
+                        if self._is_record_deprecated(item):
+                            continue
+                        eval_text = (
+                            item.get("evaluation")
+                            or item.get("evaluation_text")
+                            or item.get("content")
+                            or item.get("summary")
+                            or item.get("description")
+                            or item.get("text")
+                            or item.get("title")
+                            or item.get("name")
+                        )
+                        if eval_text and str(eval_text).strip():
+                            active_records.append(str(eval_text).strip())
+                    elif isinstance(item, str) and item.strip():
+                        active_records.append(item.strip())
+
+                return _dedup_clean_list(active_records)
+            except Exception as exc:
+                if strict_mode:
+                    raise
+                logger.warning(f"Failed to retrieve user evaluations from '{url}': {exc}. Returning [].")
+                return []
 
     # ------------------------------------------------------------------
     # LangGraph Node 1: Retrieve User Profile -> UserState
@@ -482,6 +663,8 @@ class EntryPoint:
         self,
         state: Union[EntryPointState, Mapping[str, Any]],
         config: Optional[RunnableConfig] = None,
+        *,
+        raise_on_error: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """LangGraph Node 1: Retrieve the user's profile and return a created `UserState`.
 
@@ -496,10 +679,12 @@ class EntryPoint:
         url = self._resolve_profile_url(current.user_id)
         jwt_token = self._extract_jwt_token(config, fallback_token=current.auth_token)
 
+        strict_mode = self.strict_profile_fetch if raise_on_error is None else bool(raise_on_error)
+
         with _logfire_span("entry_point.retrieve_user_profile", user_id=current.user_id, url=url):
             if not url:
                 msg = "Profile endpoint not configured (set BACKEND_URL and USER_PROFILE_ENDPOINT)."
-                if self.strict_profile_fetch:
+                if strict_mode:
                     raise ValueError(msg)
                 logger.warning(f"{msg} Falling back to guest UserState.")
                 return {
@@ -524,7 +709,7 @@ class EntryPoint:
                 )
                 return {"user_state": user_state}
             except Exception as exc:
-                if self.strict_profile_fetch:
+                if strict_mode:
                     raise
                 logger.warning(f"Failed to retrieve user profile from '{url}': {exc}. Using fallback UserState.")
                 return {

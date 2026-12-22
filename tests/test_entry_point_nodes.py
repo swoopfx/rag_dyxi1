@@ -14,6 +14,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from app.agents.nodes.curriculum import Curriculum
 from app.agents.nodes.entry import EntryPoint
 from app.agents.states import EntryPointState, ExtractedContextEntities, UserState
 
@@ -280,3 +281,126 @@ def test_config_user_profile_url_resolution():
         user_id="abc-1",
         endpoint="https://auth.example.com/profile/{user_id}",
     ) == "https://auth.example.com/profile/abc-1"
+    assert settings.get_user_evaluations_url(
+        user_id="abc-1",
+        backend_url="https://api.example.com/",
+        endpoint="/api/v1/users/{uuid}/evaluations",
+    ) == "https://api.example.com/api/v1/users/abc-1/evaluations"
+
+
+def test_retrieve_evaluation_filters_non_deprecated_strings_for_user():
+    captured_requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_requests.append(request)
+        return httpx.Response(
+            200,
+            json={
+                "evaluations": [
+                    {
+                        "user_id": "uuid-42",
+                        "_is_deprecacted": False,
+                        "evaluation": "Baseline tactile modulation progress",
+                    },
+                    {
+                        "user_id": "uuid-42",
+                        "_is_deprecacted": True,
+                        "evaluation": "Superseded baseline Q1",
+                    },
+                    {
+                        "user_id": "uuid-42",
+                        "is_deprecated": False,
+                        "summary": "Classroom visual schedule adherence",
+                    },
+                    {
+                        "user_id": "other-user",
+                        "is_deprecated": False,
+                        "evaluation": "Other user's evaluation should be excluded",
+                    },
+                    "Direct active string evaluation",
+                ]
+            },
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    entry = EntryPoint(
+        backend_url="https://api.example.test",
+        http_client=client,
+        use_llm=False,
+    )
+
+    evals = entry.retrieve_evaluation(
+        uuid="uuid-42",
+        config={"configurable": {"jwt_token": "eval-jwt-42"}},
+    )
+
+    assert len(captured_requests) == 1
+    assert str(captured_requests[0].url) == "https://api.example.test/users/uuid-42/evaluations"
+    assert captured_requests[0].headers["Authorization"] == "Bearer eval-jwt-42"
+    assert evals == [
+        "Baseline tactile modulation progress",
+        "Classroom visual schedule adherence",
+        "Direct active string evaluation",
+    ]
+    assert all(isinstance(item, str) for item in evals)
+
+
+def test_retrieve_evaluation_query_params_and_error_handling():
+    captured_requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_requests.append(request)
+        return httpx.Response(
+            200,
+            json=[
+                {"_is_deprecated": False, "evaluation_text": "Active speech clarity notes"},
+                {"_is_deprecated": "true", "evaluation_text": "Old speech notes"},
+            ],
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    entry = EntryPoint(
+        backend_url="https://api.example.test",
+        evaluation_endpoint="/evaluations",
+        http_client=client,
+        use_llm=False,
+    )
+
+    state = EntryPointState(user_id="user-77")
+    evals = entry.retrieve_evaluation(state, config={"configurable": {"jwt_token": "tok-77"}})
+
+    assert len(captured_requests) == 1
+    assert captured_requests[0].url.params["user_id"] == "user-77"
+    assert captured_requests[0].url.params["is_deprecated"] == "false"
+    assert evals == ["Active speech clarity notes"]
+
+    def failing_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, json={"error": "db down"})
+
+    failing_client = httpx.Client(transport=httpx.MockTransport(failing_handler))
+    resilient = EntryPoint(
+        backend_url="https://api.example.test",
+        http_client=failing_client,
+        strict_profile_fetch=False,
+        use_llm=False,
+    )
+    assert resilient.retrieve_evaluation("user-77") == []
+
+    strict = EntryPoint(
+        backend_url="https://api.example.test",
+        http_client=failing_client,
+        strict_profile_fetch=True,
+        use_llm=False,
+    )
+    with pytest.raises(httpx.HTTPStatusError):
+        strict.retrieve_evaluation("user-77")
+
+
+def test_curriculum_class_exposes_three_lifecycle_methods():
+    curriculum = Curriculum()
+    state = EntryPointState(user_id="u-1", raw_query="Build sensory routine")
+    cfg = {"configurable": {"thread_id": "t-1"}}
+
+    assert curriculum.pre_generate(state, cfg) == {}
+    assert curriculum.generate(state, cfg) == {}
+    assert curriculum.post_generate(state, cfg) == {}

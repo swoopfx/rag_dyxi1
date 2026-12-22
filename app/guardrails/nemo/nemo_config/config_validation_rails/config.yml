@@ -1,0 +1,58 @@
+# ==============================================================================
+# NVIDIA NeMo Guardrails Configuration — Runtime Config & Payload Validation Rail
+# Companion Colang Flow : app/guardrails/nemo/nemo_config/config_validation_rails/rails.co
+# Registered Action     : validate_runnable_config (app.guardrails.nemo.rails)
+# Domain                : Neurodivergent Education & Developmental Neuroscience RAG
+# ==============================================================================
+
+colang_version: "1.0"
+lowest_temperature: 0.0
+enable_rails_exceptions: false
+
+# Deterministic Colang action runs locally at 0 LLM tokens before query guardrails.
+models: []
+
+instructions:
+  - type: general
+    content: |
+      You are the Runtime Configuration & Query Payload Validation guardrail for
+      the LangGraph RAG Orchestration Workflow.
+
+      Security & Execution Gate Mandate:
+      1. Verify that LangGraph RunnableConfig['configurable'] exists and supplies
+         non-empty values for thread_id, jwt_token, and any required or declared
+         sensitive configuration keys before any query guardrails or retrieval
+         nodes execute.
+      2. Verify that the incoming query payload (entry_state / user prompt payload)
+         contains a valid, non-empty user_id.
+      3. Never echo, log, or serialize raw secret values (JWT tokens, API keys,
+         passwords, or session secrets) in refusal messages or telemetry metadata.
+      4. Short-circuit immediately with a structured block decision whenever
+         required configuration or payload identity is missing or malformed so
+         the orchestrator logs the failure and routes directly to END.
+
+rails:
+  input:
+    parallel: false
+    flows:
+      - validate runtime configuration
+
+custom_data:
+  guardrail_metadata:
+    guardrail_name: config_validation
+    colang_flow: validate runtime configuration
+    registered_action: validate_runnable_config
+    execution_stage: pre_guardrail_runtime_config_gate
+
+  policy:
+    required_keys:
+      - thread_id
+      - jwt_token
+    required_payload_fields:
+      - user_id
+    strict_jwt_format: false
+    mask_sensitive_values_in_logs: true
+
+  default_refusal_message: >
+    Request cannot proceed because required runtime configuration (thread_id, jwt_token)
+    or user payload identity (user_id) is missing or invalid.

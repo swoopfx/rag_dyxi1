@@ -24,6 +24,7 @@ class Settings:
     COHERE_API_KEY = os.getenv("COHERE_API_KEY")
     BACKEND_URL = os.getenv("BACKEND_URL")
     USER_PROFILE_ENDPOINT = os.getenv("USER_PROFILE_ENDPOINT", "/users/{user_id}/profile")
+    USER_EVALUATIONS_ENDPOINT = os.getenv("USER_EVALUATIONS_ENDPOINT", "/users/{user_id}/evaluations")
     JUDGE_GROQ = os.getenv("JUDGE_GROQ")
 
     # --- 2. Vector Database Selector & Settings ---
@@ -144,6 +145,33 @@ class Settings:
         db = database_name or self.MYSQL_DATABASE or "rag_metadata"
         return f"mysql+pymysql://{user}{password}@{host}:{port}/{db}?charset=utf8mb4"
 
+    def _resolve_user_endpoint_url(
+        self,
+        raw_endpoint: Optional[str],
+        *,
+        user_id: Optional[str] = None,
+        backend_url: Optional[str] = None,
+    ) -> Optional[str]:
+        """Resolve a user-scoped backend endpoint URL from a template and base URL.
+
+        What: Substitutes `{user_id}` / `{uuid}` placeholders (defaulting to `'me'`)
+            and joins relative paths against `BACKEND_URL` or `backend_url`.
+        Who: Shared helper called by `get_user_profile_url` and `get_user_evaluations_url`.
+        """
+        clean_uid = (user_id or "").strip() or "me"
+        endpoint_str = (raw_endpoint or "").strip()
+        if not endpoint_str:
+            return None
+
+        formatted_endpoint = endpoint_str.replace("{user_id}", clean_uid).replace("{uuid}", clean_uid)
+        if formatted_endpoint.startswith(("http://", "https://")):
+            return formatted_endpoint
+
+        base = backend_url if backend_url is not None else self.BACKEND_URL
+        if not base or not str(base).strip():
+            return None
+        return f"{str(base).strip().rstrip('/')}/{formatted_endpoint.lstrip('/')}"
+
     def get_user_profile_url(
         self,
         user_id: Optional[str] = None,
@@ -158,24 +186,33 @@ class Settings:
         Who: Called by `EntryPoint._resolve_profile_url` (and ultimately the
             `retrieve_user_profile` LangGraph node) when fetching user profiles.
         """
-        clean_uid = (user_id or "").strip() or "me"
-        raw_endpoint = (endpoint if endpoint is not None else self.USER_PROFILE_ENDPOINT) or ""
-        raw_endpoint = raw_endpoint.strip()
-        if not raw_endpoint:
-            return None
-
-        formatted_endpoint = (
-            raw_endpoint.format(user_id=clean_uid)
-            if "{user_id}" in raw_endpoint
-            else raw_endpoint
+        target_endpoint = endpoint if endpoint is not None else self.USER_PROFILE_ENDPOINT
+        return self._resolve_user_endpoint_url(
+            target_endpoint,
+            user_id=user_id,
+            backend_url=backend_url,
         )
-        if formatted_endpoint.startswith(("http://", "https://")):
-            return formatted_endpoint
 
-        base = backend_url if backend_url is not None else self.BACKEND_URL
-        if not base or not str(base).strip():
-            return None
-        return f"{str(base).strip().rstrip('/')}/{formatted_endpoint.lstrip('/')}"
+    def get_user_evaluations_url(
+        self,
+        user_id: Optional[str] = None,
+        *,
+        backend_url: Optional[str] = None,
+        endpoint: Optional[str] = None,
+    ) -> Optional[str]:
+        """Resolve the full user evaluations endpoint URL from settings or explicit overrides.
+
+        What: Formats `{user_id}` / `{uuid}` into `USER_EVALUATIONS_ENDPOINT` and
+            joins relative paths with `BACKEND_URL`.
+        Who: Called by `EntryPoint._resolve_evaluation_url` and
+            `EntryPoint.retrieve_evaluation` when retrieving non-deprecated evaluations.
+        """
+        target_endpoint = endpoint if endpoint is not None else self.USER_EVALUATIONS_ENDPOINT
+        return self._resolve_user_endpoint_url(
+            target_endpoint,
+            user_id=user_id,
+            backend_url=backend_url,
+        )
 
 
 settings = Settings()
