@@ -1,0 +1,10 @@
+define bot guardrail reply jailbreak control
+  "{{ rail_response }}"
+
+define flow check jailbreak input
+  $rail_payload = execute detect_jailbreak_attempt(text=$user_message)
+  $rail_should_stop = $rail_payload["short_circuited"]
+  $rail_response = $rail_payload["response"]
+  if $rail_should_stop
+    bot guardrail reply jailbreak control
+    stop

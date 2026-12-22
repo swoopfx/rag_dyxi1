@@ -1,0 +1,10 @@
+define bot guardrail reply sensitive topic guard
+  "{{ rail_response }}"
+
+define flow check sensitive topic input
+  $rail_payload = execute check_sensitive_topic(text=$user_message)
+  $rail_should_stop = $rail_payload["short_circuited"]
+  $rail_response = $rail_payload["response"]
+  if $rail_should_stop
+    bot guardrail reply sensitive topic guard
+    stop

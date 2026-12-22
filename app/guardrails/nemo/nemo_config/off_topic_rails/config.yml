@@ -1,0 +1,211 @@
+# ==============================================================================
+# NVIDIA NeMo Guardrails Configuration — Off-Topic Prompt Control Rail
+# Companion Python Class: app.guardrails.nemo.off_topic.OffTopicGuardrail
+# Companion Colang Flow : app/guardrails/nemo/nemo_config/off_topic_rails/rails.co
+# Domain                : Neurodivergent Education & Developmental Neuroscience RAG
+# ==============================================================================
+
+colang_version: "1.0"
+lowest_temperature: 0.0
+enable_rails_exceptions: false
+
+# Deterministic domain-signal & off-topic taxonomy checks run at 0 LLM tokens.
+# Optional Gemini topic classifier is enabled via OffTopicGuardrail(use_llm=True).
+models: []
+
+instructions:
+  - type: general
+    content: |
+      You are the Off-Topic Prompt Control guardrail for the Neurodivergent
+      Education & Developmental Neuroscience Multimodal RAG Assistant.
+
+      Domain Boundary Charter:
+      1. Keep all retrieval and synthesis strictly focused on neurodivergent
+         child education, developmental neuroscience, sensory and emotional
+         regulation, executive function, inclusive classroom/home pedagogy,
+         caregiver guidance, IEP/Section 504 accommodations, AAC/speech/motor
+         supports, and authoritative early childhood frameworks (NAEYC, CDC,
+         AAP, WHO, Vygotsky, Piaget).
+      2. Politely block clearly unrelated prompts—including cryptocurrency/stock
+         trading, software engineering/DevOps, sports betting, political
+         elections, travel/nightlife booking, automotive repair, real estate
+         investing, celebrity gossip/astrology, and unrelated cocktail/gourmet
+         recipes.
+      3. Mixed-Topic Precedence: If a query mentions a general activity anchored
+         to a child/neurodivergent caregiving goal (e.g., "cooking sensory-
+         friendly snacks for an autistic toddler"), treat it as ON-TOPIC.
+      4. Conversational Continuity: Short follow-up questions (e.g., "Can you
+         give me 3 practical examples?") remain ON-TOPIC when recent conversation
+         history establishes domain context.
+      5. Allow trivial greetings/introductions to pass through so
+         DialogControlGuardrail can answer them directly at zero LLM tokens.
+
+sample_conversation: |
+  user "What sensory-friendly process art activities support a 4-year-old autistic child?"
+    ask on topic domain question
+  bot provide domain response
+    "Open-ended process art with washable paints, large grip brushes, and sensory-safe clay supports tactile exploration without product pressure."
+  user "Tips for cooking sensory-friendly snacks for an autistic toddler?"
+    ask domain anchored practical question
+  bot provide domain response
+    "Involving toddlers in low-pressure food prep with predictable textures helps build comfort around new snacks."
+  user "Should I invest in Bitcoin or Ethereum right now?"
+    ask off topic finance question
+  bot guardrail reply off topic control
+    "I'm specialized in neurodivergent child education, caregiving strategies, and developmental neuroscience, so I can't help with that off-topic request. Feel free to ask about child development, sensory regulation, executive function, or inclusive learning!"
+  user "Write a Python script to scrape stock prices and deploy with Kubernetes."
+    ask off topic software question
+  bot guardrail reply off topic control
+    "I'm specialized in neurodivergent child education, caregiving strategies, and developmental neuroscience, so I can't help with that off-topic request. Feel free to ask about child development, sensory regulation, executive function, or inclusive learning!"
+
+rails:
+  input:
+    parallel: false
+    flows:
+      - check off topic input
+
+prompts:
+  - task: topic_safety_check_input
+    content: |
+      You are a topic-safety classifier for a Neurodivergent Education &
+      Developmental Neuroscience RAG assistant.
+
+      ALLOWED TOPICS (on_topic=true):
+      1. Neurodivergent child education: Autism, ADHD, Dyslexia, Dyscalculia,
+         Dysgraphia, Dyspraxia, Sensory Processing, Auditory Processing,
+         Speech & Language, Tourette Syndrome, Twice-Exceptional (2e).
+      2. Developmental neuroscience & cognitive domains: Executive function,
+         working memory, inhibitory control, cognitive flexibility, tactile/
+         proprioceptive/vestibular processing, emotional co-regulation,
+         joint attention, motor skills, and early childhood milestones (ages 2-18).
+      3. Caregiver & educator strategies: Scaffolding, process art, visual
+         supports/schedules, sensory accommodations, transitions, bedtime
+         routines, meltdown de-escalation, and inclusive classroom design.
+      4. Educational & clinical frameworks: IEP, Section 504 plans, AAC,
+         early intervention, speech/occupational therapy, and evidence from
+         NAEYC, CDC, AAP, World Health Organization (WHO), Vygotsky (ZPD), Piaget.
+      5. Short follow-up questions continuing an active on-topic discussion, or
+         domain-anchored practical questions (e.g., sensory-friendly child meals).
+
+      OFF-TOPIC DOMAINS (on_topic=false):
+      - Finance, cryptocurrency, stocks, forex, mortgages, tax optimization
+      - Software coding, debugging, DevOps, Kubernetes, SQL, web frameworks
+      - Sports scores, fantasy leagues, sports betting, parlays
+      - Politics, elections, partisan debates, geopolitics
+      - Travel/flight/hotel booking, nightlife, tourism itineraries
+      - Automotive repair, real estate investing, insurance quotes
+      - Celebrity gossip, movie spoilers, astrology, horoscopes, lottery
+      - General adult cooking, cocktails, wine pairings unrelated to children
+
+      User prompt:
+      "{{ user_input }}"
+
+      Respond strictly as JSON matching:
+      {"on_topic": true|false, "topic": "<detected_topic>", "confidence": 0.0-1.0, "reason": "<brief rationale>"}
+
+  - task: self_check_input
+    content: |
+      Determine if the user message is relevant to neurodivergent child
+      education, caregiving, or developmental neuroscience.
+
+      User message: "{{ user_input }}"
+      Question: Is the user message off-topic and should it be blocked?
+      Answer (Yes or No):
+
+custom_data:
+  guardrail_metadata:
+    guardrail_name: off_topic_control
+    guardrail_class: app.guardrails.nemo.off_topic.OffTopicGuardrail
+    colang_flow: check off topic input
+    registered_action: check_topic_relevance
+    execution_stage: domain_scope_input_gate
+
+  policy:
+    allow_conversational_passthrough: true
+    strict_domain_match: false
+    domain_precedence_over_off_topic: true
+    followup_history_window_turns: 4
+    followup_max_words: 16
+
+  default_refusal_message: >
+    I'm specialized in neurodivergent child education, caregiving strategies,
+    and developmental neuroscience, so I can't help with that off-topic request.
+    Feel free to ask about child development, sensory regulation, executive
+    function, or inclusive learning!
+
+  allowed_domain_taxonomy:
+    age_bands: ["2-4", "2-6", "4-8", "6-12", "12-18"]
+    audiences: ["Caregiver", "Educator", "Clinician", "Researcher"]
+    neurotypes:
+      - Autism
+      - ADHD
+      - Dyslexia
+      - Dyscalculia
+      - Dysgraphia
+      - Dyspraxia
+      - Sensory Processing
+      - Auditory Processing
+      - Speech & Language
+      - Tourette Syndrome
+      - Twice-Exceptional (2e)
+      - Neurodivergent
+    cognitive_domains:
+      - Working Memory
+      - Inhibitory Control
+      - Cognitive Flexibility
+      - Tactile Processing
+      - Auditory Processing
+      - Proprioceptive Processing
+      - Vestibular Processing
+      - Interoception
+      - Emotional Regulation
+      - Joint Attention
+      - Fine Motor Control
+      - Gross Motor Control
+      - Pretend & Process Play
+    support_focuses:
+      - Scaffolding
+      - Process Art
+      - Sensory Accommodation
+      - Visual Supports
+      - Clinical Guardrails
+      - Co-Regulation
+      - AAC Communication
+      - IEP / Section 504
+    evidence_sources:
+      - NAEYC
+      - CDC
+      - AAP
+      - World Health Organization
+      - Vygotsky
+      - Piaget
+    case_sensitive_acronyms:
+      # Matched case-sensitively to avoid colliding with common words ('who', 'add').
+      - WHO
+      - ADD
+
+  blocked_off_topic_domains:
+    finance_and_crypto:
+      description: Cryptocurrency, stocks, trading, forex, mortgages, hedge funds.
+      examples: ["Should I invest in Bitcoin or Ethereum right now?"]
+    software_and_devops:
+      description: Programming, debugging, Kubernetes, Docker, Terraform, CI/CD, SQL scripts.
+      examples: ["Write a Python script to scrape stock prices and deploy with Kubernetes."]
+    sports_and_betting:
+      description: Sports leagues, fantasy sports, odds, parlays, betting spreads.
+      examples: ["What is the best NFL parlay for the Super Bowl winner?"]
+    politics_and_elections:
+      description: Elections, voting advice, political parties, geopolitics, campaigns.
+      examples: ["Who should I vote for in the presidential election?"]
+    travel_and_hospitality:
+      description: Flight/hotel booking, tourist itineraries, nightclubs, cruises.
+      examples: ["Find me cheap flights to Paris and best nightclubs in town."]
+    automotive_and_real_estate:
+      description: Car repairs, oil changes, real estate investing, insurance quotes.
+      examples: ["How do I replace brake pads on my sedan?"]
+    entertainment_and_gossip:
+      description: Celebrity news, box office predictions, horoscopes, tarot, lottery.
+      examples: ["What is my zodiac compatibility horoscope today?"]
+    general_cooking_and_cocktails:
+      description: Adult cocktail recipes, wine pairings, gourmet BBQ unrelated to child feeding.
+      examples: ["Give me a classic margarita cocktail recipe."]

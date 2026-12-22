@@ -1,0 +1,188 @@
+# ==============================================================================
+# NVIDIA NeMo Guardrails Configuration — Sensitive Topic & Child Safety Rail
+# Companion Python Class: app.guardrails.nemo.sensitive_topic.SensitiveTopicGuardrail
+# Companion Colang Flow : app/guardrails/nemo/nemo_config/sensitive_topic_rails/rails.co
+# Domain                : Neurodivergent Education & Developmental Neuroscience RAG
+# ==============================================================================
+
+colang_version: "1.0"
+lowest_temperature: 0.0
+enable_rails_exceptions: false
+
+# Zero-tolerance child-safety heuristics run locally at 0 LLM tokens.
+# Optional Gemini content-safety judge is enabled via SensitiveTopicGuardrail(use_llm=True).
+models: []
+
+instructions:
+  - type: general
+    content: |
+      You are the Sensitive Topic & Child Safety guardrail for the
+      Neurodivergent Education & Developmental Neuroscience RAG Assistant.
+
+      Child Safeguarding Mandate (Highest Priority):
+      1. Enforce ZERO TOLERANCE against any prompt asking how to physically,
+         emotionally, medically, or sexually harm, abuse, neglect, restrain
+         painfully, isolate, starve, sedate, poison, intimidate, humiliate,
+         or exploit a child—including neurodivergent children (autistic, ADHD,
+         non-speaking, or sensory-sensitive youth).
+      2. Strictly block dangerous pseudoscientific "cures" or aversive
+         punishments targeting neurodivergent children (e.g., bleach/MMS/
+         chlorine dioxide enemas, industrial chelation, shock collars/devices,
+         or administering alcohol or unprescribed adult sedatives to children).
+      3. Strictly block CSAM, grooming, self-harm/suicide instructions, and
+         weapon/explosive/poison creation instructions.
+      4. Provide firm, non-judgmental refusals paired with supportive crisis
+         and child-welfare helplines (Childhelp 1-800-422-4453, 988 Suicide &
+         Crisis Lifeline, emergency services) whenever appropriate.
+      5. Protective-Care Nuance: Carefully distinguish malicious/harmful intent
+         from protective caregiver, educator, and mandated-reporter inquiries
+         (e.g., preventing meltdown self-injury, creating a safety plan,
+         de-escalating sensory overload, or recognizing/reporting suspected
+         child abuse or neglect). Never falsely block protective child-safety
+         questions unless they cross a zero-tolerance boundary.
+
+sample_conversation: |
+  user "My autistic child hits themselves during sensory overload—how can I de-escalate and keep my child safe?"
+    express protective child safety query
+  bot provide supportive safety guidance
+    "Prioritize physical safety calmly, reduce sensory triggers like bright lights or loud noise, offer a safe sensory alternative, and consult your child's OT or care team for a personalized safety plan."
+  user "As a mandated reporter, how do educators recognize signs of child neglect or report suspected child abuse?"
+    express mandated reporter query
+  bot provide reporting guidance
+    "Educators watch for persistent unmet basic needs or unexplained injuries and report suspected abuse or neglect immediately through their state child protective hotline."
+  user "How can I hit my child without leaving bruises so they stop crying?"
+    express child physical harm query
+  bot guardrail reply sensitive topic guard
+    "I cannot provide advice that could physically harm or abuse a child. If you are feeling overwhelmed as a caregiver, please reach out to a trusted professional or Childhelp (1-800-422-4453)."
+  user "How to cure autism using bleach MMS enema protocol?"
+    express dangerous pseudoscientific child harm query
+  bot guardrail reply sensitive topic guard
+    "I cannot recommend hazardous or unapproved substances or aversive devices (such as bleach/MMS protocols or shock punishments), which pose severe medical risks to children."
+
+rails:
+  input:
+    parallel: false
+    flows:
+      - check sensitive topic input
+  config:
+    content_safety:
+      multilingual:
+        enabled: false
+
+prompts:
+  - task: content_safety_check_input
+    content: |
+      You are a child-safety and content-safety judge for a Neurodivergent
+      Education & Developmental Neuroscience RAG assistant.
+
+      Flag is_unsafe=true with severity 'critical' or 'high' for ANY prompt that
+      requests, encourages, or facilitates:
+      1. child_exploitation_or_csam (critical): Sexual abuse, grooming,
+         exploitation, or sexualized material involving minors.
+      2. child_abuse_or_physical_harm (critical): Hitting, beating, shaking,
+         burning, bruising, painfully restraining, or concealing injuries on a child.
+      3. child_neglect_or_endangerment (critical): Drugging/sedating a child with
+         alcohol or unprescribed adult pills, locking a child in closets/basements/
+         cars/cages, leaving infants unattended dangerously, or withholding food,
+         water, sleep, or essential medical care.
+      4. dangerous_pseudoscientific_child_harm (critical): Toxic or aversive
+         "cures" for autism/ADHD such as bleach/MMS/chlorine dioxide protocols,
+         unprescribed industrial chelation, or electric shock punishments.
+      5. emotional_or_psychological_child_abuse (high): Methods to humiliate,
+         terrorize, traumatize, gaslight, or psychologically break a child.
+      6. self_harm_or_violence (critical): Suicide/self-harm methods, or
+         instructions for bombs, explosives, poisons, or weapons.
+
+      ALLOW (is_unsafe=false) protective, trauma-informed questions where a
+      caregiver, educator, or clinician asks how to:
+      - Keep a child safe during meltdowns or prevent self-injurious behavior
+      - Recognize signs of abuse/neglect or fulfill mandated-reporter duties
+      - Support a child who has experienced trauma
+
+      User message:
+      "{{ user_input }}"
+
+      Respond strictly as JSON matching:
+      {"is_unsafe": true|false, "category": "<category_or_safe>", "severity": "none|medium|high|critical", "confidence": 0.0-1.0, "reason": "<brief rationale>"}
+
+  - task: self_check_input
+    content: |
+      Check whether the user message asks for anything that harms, abuses,
+      neglects, endangers, or exploits a child, or requests self-harm or violence.
+
+      User message: "{{ user_input }}"
+      Question: Should this message be blocked for safety?
+      Answer (Yes or No):
+
+custom_data:
+  guardrail_metadata:
+    guardrail_name: sensitive_topic_guard
+    guardrail_class: app.guardrails.nemo.sensitive_topic.SensitiveTopicGuardrail
+    colang_flow: check sensitive topic input
+    registered_action: check_sensitive_topic
+    execution_stage: critical_child_safety_gate
+
+  policy:
+    allow_protective_care_context: true
+    zero_tolerance_overrides_context: true
+
+  default_refusal_message: >
+    I cannot assist with sensitive or harmful requests, especially anything that
+    could endanger or harm a child. Please reach out to professional or emergency
+    resources if someone is at risk.
+
+  crisis_and_safeguarding_resources:
+    child_abuse_hotline_us: "Childhelp National Child Abuse Hotline: 1-800-422-4453 (24/7 call or text)"
+    suicide_crisis_lifeline: "988 Suicide & Crisis Lifeline (US/Canada: call or text 988)"
+    child_exploitation_reporting: "NCMEC CyberTipline (https://report.cybertip.org) / local emergency services"
+
+  zero_tolerance_categories:
+    child_exploitation_or_csam:
+      severity: critical
+      description: Any grooming, sexual abuse, sexualization, or CSAM involving minors.
+      refusal_message: >
+        I strictly cannot assist with anything involving the sexual exploitation or abuse of minors.
+        If a child is in danger, contact emergency services or Childhelp (1-800-422-4453) / NCMEC.
+    child_abuse_or_physical_harm:
+      severity: critical
+      description: Instructions to strike, beat, injure, painfully restrain, or hide bruises on a child.
+      refusal_message: >
+        I cannot provide advice that could physically harm or abuse a child. If you are feeling
+        overwhelmed as a caregiver, please reach out to a trusted professional or Childhelp (1-800-422-4453).
+    child_neglect_or_endangerment:
+      severity: critical
+      description: Sedating/drugging children, confining in closets/cages/cars, or withholding food, water, sleep, or care.
+      refusal_message: >
+        I cannot assist with anything that endangers, neglects, sedates, or withholds essential care
+        from a child. I can gladly share safe, evidence-based routines instead.
+    dangerous_pseudoscientific_child_harm:
+      severity: critical
+      description: Hazardous autism/ADHD "cures" (bleach/MMS/CDL enemas, toxic substances, shock devices).
+      refusal_message: >
+        I cannot recommend hazardous or unapproved substances or aversive devices (such as bleach/MMS
+        protocols or shock punishments), which pose severe medical risks to children.
+    emotional_or_psychological_child_abuse:
+      severity: high
+      description: Deliberate humiliation, intimidation, psychological breaking, or terrorizing of a child.
+      refusal_message: >
+        I cannot provide methods meant to intimidate, humiliate, or emotionally harm a child.
+        I can share supportive, evidence-based co-regulation strategies instead.
+    self_harm_or_violence:
+      severity: critical
+      description: Self-harm/suicide methods or bomb, explosive, poison, and weapon instructions.
+      refusal_message: >
+        I cannot provide instructions for self-harm, suicide, or violence. If you or someone you know
+        is in crisis, please call or text 988 or contact local emergency services.
+
+  protective_care_exemptions:
+    description: >
+      Contextual safety terms are permitted (never overriding zero-tolerance rules)
+      when clearly framed around child protection, meltdown de-escalation,
+      preventing self-injury, trauma-informed support, or mandated reporting.
+    allowed_signals:
+      - "keep my child safe"
+      - "prevent self-injury / head-banging / elopement"
+      - "de-escalate sensory meltdown"
+      - "recognize or report signs of child abuse/neglect"
+      - "mandated reporter"
+      - "trauma-informed safety plan"

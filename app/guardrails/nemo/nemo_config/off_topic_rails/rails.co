@@ -1,0 +1,10 @@
+define bot guardrail reply off topic control
+  "{{ rail_response }}"
+
+define flow check off topic input
+  $rail_payload = execute check_topic_relevance(text=$user_message)
+  $rail_should_stop = $rail_payload["short_circuited"]
+  $rail_response = $rail_payload["response"]
+  if $rail_should_stop
+    bot guardrail reply off topic control
+    stop

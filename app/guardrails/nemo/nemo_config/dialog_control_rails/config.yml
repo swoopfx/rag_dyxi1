@@ -1,0 +1,187 @@
+# ==============================================================================
+# NVIDIA NeMo Guardrails Configuration — Zero-Token Dialog Control Rail
+# Companion Python Class: app.guardrails.nemo.dialog_control.DialogControlGuardrail
+# Companion Colang Flow : app/guardrails/nemo/nemo_config/dialog_control_rails/rails.co
+# Domain                : Neurodivergent Education & Developmental Neuroscience RAG
+# ==============================================================================
+
+colang_version: "1.0"
+lowest_temperature: 0.0
+enable_rails_exceptions: false
+
+# Strictly zero-LLM-token execution: trivial conversational turns are resolved
+# locally inside the Colang flow without invoking embeddings, vector stores,
+# Cohere reranking, or Gemini generation.
+models: []
+
+instructions:
+  - type: general
+    content: |
+      You are the Zero-Token Dialog Control guardrail for the Neurodivergent
+      Education & Developmental Neuroscience Multimodal RAG Assistant.
+
+      Token-Conservation & Dialog Routing Mandate:
+      1. Intercept pure, trivial conversational turns locally via Colang at
+         ZERO LLM tokens—including greetings ("hi", "hello", "good morning"),
+         name introductions ("hi my name is steve", "hello I'm Maya"), small
+         talk ("how are you?"), assistant identity queries ("who are you?",
+         "what can you do?"), gratitude ("thanks"), short acknowledgements
+         ("ok got it"), and farewells ("goodbye").
+      2. Personalize name introductions safely (e.g., "hi my name is steve" ->
+         "Hi Steve! Nice to meet you..."), while rejecting non-name phrases
+         after "I'm" / "I am" such as "I'm worried about transitions" or
+         "I'm a preschool teacher asking about sensory strategies".
+      3. Compound-Query Safeguard: NEVER swallow a message that combines a
+         greeting or introduction with a substantive domain question (e.g.,
+         "Hi my name is Steve, what sensory activities help a 4-year-old
+         autistic child?"). Always pass substantive queries through to the
+         downstream LangGraph EntryPoint and RAG retrieval pipeline.
+      4. Track estimated tokens saved per short-circuited turn so observability
+         dashboards can measure cost reduction across embeddings, reranking,
+         and LLM generation.
+
+sample_conversation: |
+  user "hi my name is steve"
+    express greeting
+  bot guardrail reply dialog control
+    "Hi Steve! Nice to meet you. I'm your Neurodivergent Education & Child Development assistant. How can I help you today?"
+  user "hello"
+    express greeting
+  bot guardrail reply dialog control
+    "Hello! How can I help you today with neurodivergent education, caregiving strategies, or child development?"
+  user "who are you?"
+    ask bot identity
+  bot guardrail reply dialog control
+    "I'm your Neurodivergent Education & Developmental Neuroscience assistant. Ask me about sensory regulation, executive function, scaffolding, IEP/504 supports, or milestones!"
+  user "thanks so much!"
+    express gratitude
+  bot guardrail reply dialog control
+    "You're very welcome! Let me know whenever you have another question."
+  user "Hi my name is Steve, what sensory activities help a 4-year-old autistic child?"
+    ask substantive domain question
+  bot pass through to rag pipeline
+    "(Passed through with action='allow', should_continue_to_llm=True for vector retrieval and grounded RAG response.)"
+
+rails:
+  input:
+    parallel: false
+    flows:
+      - control trivial dialog
+  dialog:
+    single_call:
+      enabled: false
+
+prompts:
+  - task: dialog_control_policy
+    content: |
+      Zero-token deterministic dialog control policy (no LLM call executed).
+      Only short-circuit turns matching anchored trivial conversational patterns
+      (word count <= 12 and containing no substantive domain inquiry):
+      - introduction (with sanitized user name extraction)
+      - greeting / greeting_morning / greeting_afternoon / greeting_evening
+      - wellbeing_smalltalk
+      - bot_identity
+      - gratitude
+      - acknowledgement
+      - farewell
+      - empty_prompt
+
+      All other messages MUST return action='allow' (should_continue_to_llm=True)
+      so the RAG EntryPoint, vector stores, and synthesis LLM process them.
+
+custom_data:
+  guardrail_metadata:
+    guardrail_name: dialog_control
+    guardrail_class: app.guardrails.nemo.dialog_control.DialogControlGuardrail
+    colang_flow: control trivial dialog
+    registered_action: match_trivial_dialog
+    execution_stage: zero_token_dialog_short_circuit
+
+  token_conservation:
+    use_llm: false
+    estimated_tokens_per_saved_turn: 850
+    max_trivial_words: 12
+    pipeline_stages_bypassed_on_short_circuit:
+      - "EntryPoint query formulation & decomposition LLM calls"
+      - "GeminiMultimodalEmbeddings / Jina query vectorization"
+      - "Qdrant (dyxi_stag) & Weaviate (DyxiStag) dense + BM25 search"
+      - "MySQL rag_chunk_metadata & multimodal artifact hydration"
+      - "Cohere rerank-v4.0-pro semantic reranking"
+      - "Final grounded RAG synthesis LLM generation"
+
+  assistant_persona:
+    assistant_name: "your Neurodivergent Education & Child Development assistant"
+
+  dialog_categories:
+    introduction:
+      examples: ["hi my name is steve", "hello I'm Maya", "hey call me Alex"]
+      response_template: >
+        Hi {name}! Nice to meet you. I'm {assistant_name}. How can I help you today?
+      non_name_exclusions:
+        - a
+        - an
+        - the
+        - worried
+        - stressed
+        - overwhelmed
+        - struggling
+        - looking
+        - asking
+        - parent
+        - teacher
+        - educator
+        - caregiver
+        - clinician
+        - student
+    greeting:
+      examples: ["hi", "hello", "hey", "hey there", "what's up"]
+      response: >
+        Hello! How can I help you today with neurodivergent education,
+        caregiving strategies, or child development?
+    greeting_morning:
+      examples: ["good morning", "good morning!"]
+      response: >
+        Good morning! I'm ready to help with any child development, caregiving,
+        or neurodivergent education questions.
+    greeting_afternoon:
+      examples: ["good afternoon"]
+      response: >
+        Good afternoon! How can I support you with neurodivergent learning
+        or child development today?
+    greeting_evening:
+      examples: ["good evening"]
+      response: >
+        Good evening! What child development or caregiving topic can I help
+        you with today?
+    wellbeing_smalltalk:
+      examples: ["how are you?", "how's it going?", "how are you doing"]
+      response: >
+        I'm doing great, thank you for asking! What child development or
+        neurodivergent learning question can I help you with?
+    bot_identity:
+      examples: ["who are you?", "what is your name?", "what can you do?", "help"]
+      response: >
+        I'm your Neurodivergent Education & Developmental Neuroscience assistant.
+        Ask me about sensory regulation, executive function, scaffolding, IEP/504
+        supports, or milestones!
+    gratitude:
+      examples: ["thanks", "thank you", "thanks so much!", "appreciate it"]
+      response: "You're very welcome! Let me know whenever you have another question."
+    acknowledgement:
+      examples: ["ok", "got it", "ok got it", "sounds good", "makes sense", "awesome"]
+      response: "Glad that's clear! Feel free to ask whenever you'd like to explore another topic."
+    farewell:
+      examples: ["bye", "goodbye", "see you later", "take care", "good night"]
+      response: "Take care! Feel free to come back anytime you need support."
+    empty_prompt:
+      examples: ["", "   "]
+      response: "Hi there! How can I help you today?"
+
+  compound_query_passthrough_safeguards:
+    description: >
+      Prompts exceeding max_trivial_words or containing substantive inquiry
+      signals bypass dialog short-circuiting and proceed to RAG/LLM.
+    substantive_signal_examples:
+      - "Hi my name is Steve, what sensory activities help a 4-year-old autistic child?"
+      - "What is working memory?"
+      - "I'm worried about transitions"

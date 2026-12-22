@@ -1,0 +1,31 @@
+define user express greeting
+  "hi"
+  "hello"
+  "hey"
+  "good morning"
+  "hi my name is Steve"
+
+define user express farewell
+  "bye"
+  "goodbye"
+  "see you later"
+
+define user express gratitude
+  "thanks"
+  "thank you"
+
+define user ask bot identity
+  "who are you"
+  "what is your name"
+  "what can you do"
+
+define bot guardrail reply dialog control
+  "{{ rail_response }}"
+
+define flow control trivial dialog
+  $rail_payload = execute match_trivial_dialog(text=$user_message)
+  $rail_should_stop = $rail_payload["short_circuited"]
+  $rail_response = $rail_payload["response"]
+  if $rail_should_stop
+    bot guardrail reply dialog control
+    stop
