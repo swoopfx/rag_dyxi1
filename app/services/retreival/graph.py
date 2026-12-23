@@ -2,9 +2,11 @@
 
 Consumes NVIDIA NeMo Guardrails YAML/Colang configurations directly from
 `app/guardrails/nemo/nemo_config/` via `app.guardrails.nemo.load_rails`, runs
-`retrieve_user_profile` and `retrieve_evaluation` in parallel after
-`process_entry_point`, and routes every config, guardrail, or retrieval failure
-through one centralized, normalized `WorkflowError` reporting node:
+`retrieve_user_profile` (populating `user_state: UserState`) and
+`retrieve_evaluation` in parallel after `process_entry_point`, aggregates them
+into the refined `AggregatedHandoffState` for the next downstream node, and
+routes every config, guardrail, or retrieval failure through one centralized,
+normalized `WorkflowError` reporting node:
 
     START
       -> validate_config      (LLMRails action: validate_runnable_config)
@@ -34,11 +36,15 @@ from langgraph.graph import END, START, StateGraph
 from nemoguardrails import LLMRails
 
 from app.agents.nodes.entry import EntryPoint
-from app.agents.states.entry_state import AggregatedUserContext, EntryPointState
+from app.agents.states.entry_state import EntryPointState
 from app.agents.states.error_state import (
     WorkflowError,
     build_workflow_error,
     report_workflow_errors,
+)
+from app.agents.states.orchestration_state import (
+    AggregatedHandoffState,
+    OrchestrationState,
 )
 from app.agents.states.user_state import UserState
 from app.guardrails.nemo import NEMO_CONFIG_DIR, arun_rails, load_rails, run_rails
@@ -61,8 +67,17 @@ NODE_LOG_WORKFLOW_ERROR = "log_workflow_error"
 NODE_LOG_GUARDRAIL_ERROR = NODE_LOG_WORKFLOW_ERROR
 
 
-def _coerce_state(state: Union[EntryPointState, Mapping[str, Any]]) -> EntryPointState:
-    return state if isinstance(state, EntryPointState) else EntryPointState.model_validate(dict(state))
+def _coerce_state(
+    state: Union[OrchestrationState, EntryPointState, Mapping[str, Any]],
+) -> OrchestrationState:
+    if isinstance(state, OrchestrationState):
+        return state
+    if isinstance(state, EntryPointState):
+        data = state.model_dump()
+        if state.auth_token is not None:
+            data["auth_token"] = state.auth_token
+        return OrchestrationState.model_validate(data)
+    return OrchestrationState.model_validate(dict(state))
 
 
 def _extract_query(state: EntryPointState) -> str:
@@ -119,7 +134,7 @@ def build_orchestration_graph(
     run_entry_point: bool = True,
     error_log_path: Optional[Union[str, Path]] = None,
 ) -> StateGraph:
-    """Build the LangGraph `StateGraph(EntryPointState)` backed directly by `LLMRails(rails_config)`."""
+    """Build the LangGraph `StateGraph(OrchestrationState)` backed directly by `LLMRails(rails_config)`."""
     rails_map = load_nemo_rails(
         nemo_config_dir=nemo_config_dir,
         required_sensitive_keys=required_sensitive_keys,
@@ -129,12 +144,11 @@ def build_orchestration_graph(
     log_path = Path(error_log_path) if error_log_path is not None else DEFAULT_ERROR_LOG_PATH
 
     def _config_state_update(
-        cur: EntryPointState,
+        cur: OrchestrationState,
         verdict: Dict[str, Any],
         config: Optional[RunnableConfig],
     ) -> Dict[str, Any]:
         meta = verdict.get("metadata") or {}
-        validated_keys = list(meta.get("validated_keys") or [])
         missing_keys = list(meta.get("missing_keys") or []) + list(meta.get("invalid_keys") or [])
         missing_payload = list(meta.get("missing_payload_fields") or [])
         results = {"config_validation": verdict}
@@ -158,13 +172,7 @@ def build_orchestration_graph(
             )
             return {
                 "config_valid": False,
-                "validated_config_keys": validated_keys,
-                "missing_config_keys": missing_keys,
-                "missing_payload_fields": missing_payload,
-                "config_validation_error": reason,
                 "guardrail_passed": False,
-                "failed_guardrail": "config_validation",
-                "guardrail_error": reason,
                 "guardrail_results": results,
                 "final_response": verdict.get("response") or None,
                 "orchestration_status": "config_failed",
@@ -174,15 +182,11 @@ def build_orchestration_graph(
             }
         return {
             "config_valid": True,
-            "validated_config_keys": validated_keys,
-            "missing_config_keys": [],
-            "missing_payload_fields": [],
-            "config_validation_error": None,
             "guardrail_results": results,
         }
 
     def _query_state_update(
-        cur: EntryPointState,
+        cur: OrchestrationState,
         rail_key: str,
         verdict: Dict[str, Any],
         config: Optional[RunnableConfig],
@@ -207,8 +211,6 @@ def build_orchestration_graph(
             )
             return {
                 "guardrail_passed": False,
-                "failed_guardrail": rail_key,
-                "guardrail_error": reason,
                 "guardrail_results": results,
                 "final_response": verdict.get("response") or None,
                 "orchestration_status": "guardrail_failed",
@@ -221,7 +223,7 @@ def build_orchestration_graph(
             update["guardrail_passed"] = True
         return update
 
-    def _validate_config_sync(state: EntryPointState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
+    def _validate_config_sync(state: OrchestrationState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
         cur = _coerce_state(state)
         verdict = run_rails(
             rails_map["config_validation"],
@@ -232,7 +234,10 @@ def build_orchestration_graph(
         )
         return _config_state_update(cur, verdict, config)
 
-    async def _validate_config_async(state: EntryPointState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
+    async def _validate_config_async(
+        state: OrchestrationState,
+        config: Optional[RunnableConfig] = None,
+    ) -> Dict[str, Any]:
         cur = _coerce_state(state)
         verdict = await arun_rails(
             rails_map["config_validation"],
@@ -244,7 +249,7 @@ def build_orchestration_graph(
         return _config_state_update(cur, verdict, config)
 
     def _make_query_node(rail_key: str, *, is_final_rail: bool = False) -> RunnableLambda:
-        def _sync(state: EntryPointState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
+        def _sync(state: OrchestrationState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
             cur = _coerce_state(state)
             verdict = run_rails(
                 rails_map[rail_key],
@@ -255,7 +260,7 @@ def build_orchestration_graph(
             )
             return _query_state_update(cur, rail_key, verdict, config, is_final_rail=is_final_rail)
 
-        async def _async(state: EntryPointState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
+        async def _async(state: OrchestrationState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
             cur = _coerce_state(state)
             verdict = await arun_rails(
                 rails_map[rail_key],
@@ -268,7 +273,7 @@ def build_orchestration_graph(
 
         return RunnableLambda(_sync, afunc=_async)
 
-    def _run_entry_query_prep(cur: EntryPointState) -> Dict[str, Any]:
+    def _run_entry_query_prep(cur: OrchestrationState) -> Dict[str, Any]:
         """Run EntryPoint query preprocessing (cleaning, entity extraction, decomposition)."""
         if not run_entry_point or cur.decomposed_queries:
             return {"guardrail_passed": True}
@@ -305,18 +310,19 @@ def build_orchestration_graph(
             update["node_errors"] = errors
         return update
 
-    def _process_entry_sync(state: EntryPointState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
+    def _process_entry_sync(state: OrchestrationState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
         return _run_entry_query_prep(_coerce_state(state))
 
-    async def _process_entry_async(state: EntryPointState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
+    async def _process_entry_async(state: OrchestrationState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
         return await asyncio.to_thread(_run_entry_query_prep, _coerce_state(state))
 
     # ------------------------------------------------------------------
-    # Parallel Branch 1: retrieve_user_profile (from EntryPoint)
+    # Parallel Branch 1: retrieve_user_profile -> `user_state: UserState`
     # ------------------------------------------------------------------
 
-    def _run_profile_retrieval(cur: EntryPointState, config: Optional[RunnableConfig]) -> Dict[str, Any]:
+    def _run_profile_retrieval(cur: OrchestrationState, config: Optional[RunnableConfig]) -> Dict[str, Any]:
         try:
+            # Returns {"user_state": UserState(...)} directly under state.user_state.
             return entry.retrieve_user_profile(cur, config=config, raise_on_error=True)
         except Exception as exc:
             err = build_workflow_error(
@@ -337,17 +343,20 @@ def build_orchestration_graph(
                 "node_errors": [f"{NODE_RETRIEVE_USER_PROFILE}: {err.message}"],
             }
 
-    def _retrieve_profile_sync(state: EntryPointState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
+    def _retrieve_profile_sync(state: OrchestrationState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
         return _run_profile_retrieval(_coerce_state(state), config)
 
-    async def _retrieve_profile_async(state: EntryPointState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
+    async def _retrieve_profile_async(
+        state: OrchestrationState,
+        config: Optional[RunnableConfig] = None,
+    ) -> Dict[str, Any]:
         return await asyncio.to_thread(_run_profile_retrieval, _coerce_state(state), config)
 
     # ------------------------------------------------------------------
-    # Parallel Branch 2: retrieve_evaluation (from EntryPoint)
+    # Parallel Branch 2: retrieve_evaluation -> `retrieved_evaluations`
     # ------------------------------------------------------------------
 
-    def _run_evaluation_retrieval(cur: EntryPointState, config: Optional[RunnableConfig]) -> Dict[str, Any]:
+    def _run_evaluation_retrieval(cur: OrchestrationState, config: Optional[RunnableConfig]) -> Dict[str, Any]:
         try:
             evals = entry.retrieve_evaluation(cur, config=config, raise_on_error=True)
             return {"retrieved_evaluations": list(evals)}
@@ -370,11 +379,11 @@ def build_orchestration_graph(
                 "node_errors": [f"{NODE_RETRIEVE_EVALUATION}: {err.message}"],
             }
 
-    def _retrieve_evaluation_sync(state: EntryPointState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
+    def _retrieve_evaluation_sync(state: OrchestrationState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
         return _run_evaluation_retrieval(_coerce_state(state), config)
 
     async def _retrieve_evaluation_async(
-        state: EntryPointState,
+        state: OrchestrationState,
         config: Optional[RunnableConfig] = None,
     ) -> Dict[str, Any]:
         return await asyncio.to_thread(_run_evaluation_retrieval, _coerce_state(state), config)
@@ -383,7 +392,7 @@ def build_orchestration_graph(
     # Parallel Fan-In Gate: verify_retrievals
     # ------------------------------------------------------------------
 
-    def verify_retrievals(state: EntryPointState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
+    def verify_retrievals(state: OrchestrationState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
         """Synchronize parallel retrievals; halt via `log_workflow_error` if any retrieval failed."""
         cur = _coerce_state(state)
         retrieval_errors = [e for e in cur.errors if e.stage == "retrieval"]
@@ -398,23 +407,16 @@ def build_orchestration_graph(
                 user_id=cur.user_id,
                 details={"query_preview": _extract_query(cur)[:200]},
             )
-            retrieval_errors = [fallback_err]
             return {
                 "errors": [fallback_err],
                 "last_error": fallback_err,
-                "failed_guardrail": fallback_err.source,
-                "guardrail_error": fallback_err.message,
                 "final_response": "Unable to retrieve required user context to complete your request.",
                 "orchestration_status": "retrieval_failed",
             }
 
         if retrieval_errors:
-            primary = retrieval_errors[0]
-            combined_msg = "; ".join(f"{e.source}: {e.message}" for e in retrieval_errors)
             return {
-                "last_error": primary,
-                "failed_guardrail": primary.source,
-                "guardrail_error": combined_msg,
+                "last_error": retrieval_errors[0],
                 "final_response": "Unable to retrieve required user context to complete your request.",
                 "orchestration_status": "retrieval_failed",
             }
@@ -422,11 +424,11 @@ def build_orchestration_graph(
         return {}
 
     # ------------------------------------------------------------------
-    # Fan-In Aggregation Node -> END
+    # Fan-In Aggregation Node -> Refined `AggregatedHandoffState` -> END
     # ------------------------------------------------------------------
 
-    def aggregate_user_context(state: EntryPointState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
-        """Aggregate verified parallel `retrieve_user_profile` + `retrieve_evaluation` results."""
+    def aggregate_user_context(state: OrchestrationState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
+        """Merge parallel `user_state` + `retrieved_evaluations` into refined `AggregatedHandoffState`."""
         cur = _coerce_state(state)
         base_profile = cur.user_state or UserState(
             name="Guest User",
@@ -441,19 +443,20 @@ def build_orchestration_graph(
             email=base_profile.email,
             active_evaluations=merged_evals,
         )
-        aggregated = AggregatedUserContext(
+        handoff = AggregatedHandoffState(
             user_state=unified_user_state,
-            evaluations=merged_evals,
+            raw_query=cur.raw_query,
             cleaned_query=cur.cleaned_query,
             formulated_query=cur.formulated_query,
-            extracted_entities=cur.extracted_entities,
             decomposed_queries=list(cur.decomposed_queries),
+            extracted_entities=cur.extracted_entities,
             metadata_filters=cur.extracted_entities.to_metadata_filters(),
+            conversation_history=list(cur.conversation_history),
         )
         return {
             "user_state": unified_user_state,
             "retrieved_evaluations": merged_evals,
-            "aggregated_result": aggregated,
+            "handoff_state": handoff,
             "guardrail_passed": True,
             "orchestration_status": "completed",
         }
@@ -462,16 +465,16 @@ def build_orchestration_graph(
     # Centralized, Uniform Error Reporting Node -> END
     # ------------------------------------------------------------------
 
-    def log_workflow_error(state: EntryPointState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
+    def log_workflow_error(state: OrchestrationState, config: Optional[RunnableConfig] = None) -> Dict[str, Any]:
         """Report all normalized `WorkflowError` records uniformly to logger and `<PROJECT_ROOT>/error.log`."""
         cur = _coerce_state(state)
         errors_to_report: List[WorkflowError] = list(cur.errors)
         if not errors_to_report:
             fallback = build_workflow_error(
                 stage="unknown",
-                source=cur.failed_guardrail or "unknown",
+                source="unknown",
                 code="workflow_error",
-                message=cur.guardrail_error or cur.config_validation_error or "Workflow halted with an error.",
+                message="Workflow halted with an unspecified error.",
                 orchestration_status=cur.orchestration_status if cur.orchestration_status != "pending" else "guardrail_failed",
                 config=config,
                 user_id=cur.user_id,
@@ -480,30 +483,24 @@ def build_orchestration_graph(
             errors_to_report = [fallback]
 
         reported = report_workflow_errors(errors_to_report, error_log_path=log_path)
-        primary = cur.last_error or reported[0]
-        return {
-            "last_error": primary,
-            "failed_guardrail": primary.source,
-            "guardrail_error": cur.guardrail_error or primary.message,
-        }
+        return {"last_error": cur.last_error or reported[0]}
 
     # ------------------------------------------------------------------
     # Conditional Routers
     # ------------------------------------------------------------------
 
-    def _route_after_config(state: EntryPointState) -> Literal["pass", "fail"]:
+    def _route_after_config(state: OrchestrationState) -> Literal["pass", "fail"]:
         cur = _coerce_state(state)
         return "pass" if cur.config_valid and not cur.errors else "fail"
 
-    def _route_after_rail(state: EntryPointState) -> Literal["pass", "fail"]:
-        cur = _coerce_state(state)
-        return "fail" if (cur.failed_guardrail or cur.errors) else "pass"
+    def _route_after_rail(state: OrchestrationState) -> Literal["pass", "fail"]:
+        return "fail" if _coerce_state(state).errors else "pass"
 
-    def _route_after_retrievals(state: EntryPointState) -> Literal["pass", "fail"]:
+    def _route_after_retrievals(state: OrchestrationState) -> Literal["pass", "fail"]:
         cur = _coerce_state(state)
         return "fail" if (cur.orchestration_status == "retrieval_failed" or cur.errors) else "pass"
 
-    graph = StateGraph(EntryPointState)
+    graph = StateGraph(OrchestrationState)
     graph.add_node(NODE_VALIDATE_CONFIG, RunnableLambda(_validate_config_sync, afunc=_validate_config_async))
     graph.add_node(NODE_CHECK_INTENT, _make_query_node("intent_check"))
     graph.add_node(NODE_CHECK_JAILBREAK, _make_query_node("jailbreak_control"))
@@ -537,7 +534,6 @@ def build_orchestration_graph(
         {"pass": NODE_PROCESS_ENTRY_POINT, "fail": NODE_LOG_WORKFLOW_ERROR},
     )
 
-    # Parallel fan-out after process_entry_point -> verify_retrievals barrier -> aggregate or log_workflow_error -> END
     graph.add_edge(NODE_PROCESS_ENTRY_POINT, NODE_RETRIEVE_USER_PROFILE)
     graph.add_edge(NODE_PROCESS_ENTRY_POINT, NODE_RETRIEVE_EVALUATION)
     graph.add_edge(NODE_RETRIEVE_USER_PROFILE, NODE_VERIFY_RETRIEVALS)
@@ -558,27 +554,27 @@ def compile_orchestration_graph(*, checkpointer: Optional[Any] = None, **graph_k
 
 
 def run_orchestration(
-    entry_state: Union[EntryPointState, Mapping[str, Any]],
+    entry_state: Union[OrchestrationState, EntryPointState, Mapping[str, Any]],
     config: Optional[RunnableConfig] = None,
     *,
     checkpointer: Optional[Any] = None,
     **graph_kwargs: Any,
-) -> EntryPointState:
+) -> OrchestrationState:
     """Execute the LangGraph guardrails orchestration workflow synchronously."""
     compiled = compile_orchestration_graph(checkpointer=checkpointer, **graph_kwargs)
-    return EntryPointState.model_validate(compiled.invoke(_coerce_state(entry_state), config=config))
+    return OrchestrationState.model_validate(compiled.invoke(_coerce_state(entry_state), config=config))
 
 
 async def arun_orchestration(
-    entry_state: Union[EntryPointState, Mapping[str, Any]],
+    entry_state: Union[OrchestrationState, EntryPointState, Mapping[str, Any]],
     config: Optional[RunnableConfig] = None,
     *,
     checkpointer: Optional[Any] = None,
     **graph_kwargs: Any,
-) -> EntryPointState:
+) -> OrchestrationState:
     """Execute the LangGraph guardrails orchestration workflow asynchronously."""
     compiled = compile_orchestration_graph(checkpointer=checkpointer, **graph_kwargs)
-    return EntryPointState.model_validate(await compiled.ainvoke(_coerce_state(entry_state), config=config))
+    return OrchestrationState.model_validate(await compiled.ainvoke(_coerce_state(entry_state), config=config))
 
 
 def export_orchestration_graph_image(

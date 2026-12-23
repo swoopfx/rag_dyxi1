@@ -14,19 +14,11 @@ Defines:
 from __future__ import annotations
 
 import operator
-from typing import Annotated, Any, Dict, Literal, Optional
+from typing import Annotated, Any, Dict, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.agents.states.error_state import ErrorStage, OrchestrationStatus, WorkflowError
 from app.agents.states.user_state import UserState
-
-
-def _merge_dicts(left: Dict[str, Any], right: Dict[str, Any]) -> Dict[str, Any]:
-    """Merge per-guardrail result dictionaries across sequential LangGraph nodes."""
-    merged = dict(left or {})
-    merged.update(right or {})
-    return merged
 
 
 class ExtractedContextEntities(BaseModel):
@@ -160,53 +152,16 @@ class QueryDecompositionResult(BaseModel):
     )
 
 
-class AggregatedUserContext(BaseModel):
-    """Unified state aggregating parallel user profile + active evaluation retrieval with query prep.
-
-    What: Combines the hydrated `UserState` (with deduplicated `active_evaluations`
-        merged from both `retrieve_user_profile` and `retrieve_evaluation`), the
-        deduplicated `evaluations` list, and preprocessed query fields from
-        `process_entry_point`.
-    Who: Produced by the `aggregate_user_context` fan-in node in `graph.py` right
-        before `END`.
-    """
-
-    model_config = ConfigDict(validate_assignment=True)
-
-    user_state: UserState = Field(
-        ...,
-        description="Validated UserState containing merged, deduplicated active evaluations.",
-    )
-    evaluations: list[str] = Field(
-        default_factory=list,
-        description="Deduplicated list of active (non-deprecated) user evaluation strings.",
-    )
-    cleaned_query: str = Field(default="", description="Cleaned standalone query text.")
-    formulated_query: str = Field(default="", description="Formulated retrieval query.")
-    extracted_entities: ExtractedContextEntities = Field(
-        default_factory=ExtractedContextEntities,
-        description="Structured context entities and Layer 2/3 metadata filters.",
-    )
-    decomposed_queries: list[str] = Field(
-        default_factory=list,
-        description="Unique atomic sub-queries ready for downstream retrieval.",
-    )
-    metadata_filters: Dict[str, Any] = Field(
-        default_factory=dict,
-        description="Flattened vector-store metadata filter dictionary derived from extracted_entities.",
-    )
-
-
 class EntryPointState(BaseModel):
     """Root LangGraph state shared across all `EntryPoint` preprocessing nodes.
 
     What: Carries incoming request inputs (`user_id`, `raw_query`,
-        `conversation_history`), the hydrated `user_state`, the `cleaned_query`
-        and `formulated_query`, `extracted_entities`, `decomposed_queries`, and
-        non-fatal `node_errors`.
+        `conversation_history`), the hydrated `user_state` (`UserState`),
+        `cleaned_query`, `formulated_query`, `extracted_entities`,
+        `decomposed_queries`, and non-fatal `node_errors`.
     Who: Instantiated by the graph caller or `EntryPoint.run()`, read and updated
-        sequentially by each node inside `EntryPoint`, and handed off to
-        downstream retrieval/generation LangGraph subgraphs.
+        by each node inside `EntryPoint`, and extended by `OrchestrationState`
+        in `graph.py`.
     """
 
     model_config = ConfigDict(validate_assignment=True)
@@ -230,18 +185,10 @@ class EntryPointState(BaseModel):
         description="Optional recent conversation turns used to resolve pronouns during query formulation.",
     )
 
-    # --- Node 1 Output: User Profile Retrieval ---
+    # --- Node 1 Output: User Profile Retrieval (UserState) ---
     user_state: Optional[UserState] = Field(
         default=None,
         description="Validated UserState hydrated from the user profile endpoint.",
-    )
-    retrieved_evaluations: list[str] = Field(
-        default_factory=list,
-        description="Active (non-deprecated) evaluation strings retrieved in parallel by retrieve_evaluation.",
-    )
-    aggregated_result: Optional[AggregatedUserContext] = Field(
-        default=None,
-        description="Aggregated user profile, active evaluations, and preprocessed query context.",
     )
 
     # --- Node 2 Output: Query Cleaning & Formulation ---
@@ -266,63 +213,8 @@ class EntryPointState(BaseModel):
         description="Unique, non-overlapping sub-queries broken down from the single formulated query.",
     )
 
-    # --- Diagnostics & Centralized Normalized Errors ---
-    # Annotated with operator.add so parallel or sequential nodes append safely without conflicts.
+    # --- Diagnostics / Non-Fatal Node Warnings ---
     node_errors: Annotated[list[str], operator.add] = Field(
         default_factory=list,
         description="Accumulated non-fatal errors or fallback notices recorded by entry nodes.",
-    )
-    errors: Annotated[list[WorkflowError], operator.add] = Field(
-        default_factory=list,
-        description="Normalized, uniform WorkflowError records accumulated across workflow stages.",
-    )
-    last_error: Optional[WorkflowError] = Field(
-        default=None,
-        description="Primary normalized WorkflowError that caused the workflow to halt, if any.",
-    )
-
-    # --- Orchestration Config Validation & Guardrails ---
-    config_valid: bool = Field(
-        default=False,
-        description="True once RunnableConfig validation passes via the LLMRails config-validation action.",
-    )
-    validated_config_keys: list[str] = Field(
-        default_factory=list,
-        description="Non-secret names of RunnableConfig keys verified before query guardrails execute.",
-    )
-    missing_config_keys: list[str] = Field(
-        default_factory=list,
-        description="Required or sensitive RunnableConfig key names that were missing or invalid.",
-    )
-    missing_payload_fields: list[str] = Field(
-        default_factory=list,
-        description="Required incoming query payload fields (e.g. 'user_id') that were missing or empty.",
-    )
-    config_validation_error: Optional[str] = Field(
-        default=None,
-        description="Safe validation error summary when RunnableConfig validation fails (never includes secret values).",
-    )
-    guardrail_passed: bool = Field(
-        default=False,
-        description="True only after config validation and intent, jailbreak, and off-topic guardrails all pass.",
-    )
-    failed_guardrail: Optional[str] = Field(
-        default=None,
-        description="Canonical name of the guardrail or validation rail that halted orchestration, if any.",
-    )
-    guardrail_error: Optional[str] = Field(
-        default=None,
-        description="Error or refusal rationale recorded when a guardrail fails.",
-    )
-    guardrail_results: Annotated[Dict[str, Dict[str, Any]], _merge_dicts] = Field(
-        default_factory=dict,
-        description="Accumulated per-rail verdict payloads keyed by canonical guardrail name.",
-    )
-    final_response: Optional[str] = Field(
-        default=None,
-        description="Safe refusal or short-circuit response returned when a guardrail halts the workflow.",
-    )
-    orchestration_status: OrchestrationStatus = Field(
-        default="pending",
-        description="Overall orchestration workflow lifecycle status.",
     )
