@@ -121,6 +121,32 @@ class OrchestrationState(EntryPointState):
         description="Refined AggregatedHandoffState produced by aggregate_user_context for downstream nodes.",
     )
 
+    # Downstream LLM synthesis inputs & response metadata (populated via LiteLLMGateway).
+    retrieved_context: str = Field(
+        default="",
+        description="Hydrated retrieval context supplied to the LLM gateway for grounded generation.",
+    )
+    system_prompt_name: str = Field(
+        default="rag_system",
+        description="Named system prompt template in app.prompt_config used for generation.",
+    )
+    user_prompt_name: str = Field(
+        default="rag_answer",
+        description="Named user prompt template in app.prompt_config used for generation.",
+    )
+    prompt_variables: Dict[str, Any] = Field(
+        default_factory=dict,
+        description="Optional custom template variables forwarded to prompt_config rendering.",
+    )
+    llm_metadata: Dict[str, Any] = Field(
+        default_factory=dict,
+        description="Execution metadata returned by LiteLLMGateway (model, deployment ID, fallback, usage).",
+    )
+    structured_response: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="Validated structured output serialized as a dictionary when response_schema is configured.",
+    )
+
 
 __all__ = [
     "AggregatedHandoffState",

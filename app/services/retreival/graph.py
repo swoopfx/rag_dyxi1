@@ -1,12 +1,15 @@
-"""LangGraph Guardrails Orchestration Workflow using `LLMRails(rails_config)`.
+"""LangGraph Guardrails Orchestration Workflow using `LLMRails(rails_config)` and `LiteLLMGateway`.
 
 Consumes NVIDIA NeMo Guardrails YAML/Colang configurations directly from
 `app/guardrails/nemo/nemo_config/` via `app.guardrails.nemo.load_rails`, runs
 `retrieve_user_profile` (populating `user_state: UserState`) and
 `retrieve_evaluation` in parallel after `process_entry_point`, aggregates them
-into the refined `AggregatedHandoffState` for the next downstream node, and
-routes every config, guardrail, or retrieval failure through one centralized,
-normalized `WorkflowError` reporting node:
+into the refined `AggregatedHandoffState`, invokes `LiteLLMGateway` (primary
+`gemini/gemini-3.5-flash-lite` with `least-busy` fallback routing across
+`gpt-6-luna` and `deepseek/deepseek-v4-flash`, rendered from `app.prompt_config`)
+to generate the final response, and routes every config, guardrail, retrieval,
+or generation failure through one centralized, normalized `WorkflowError`
+reporting node:
 
     START
       -> validate_config      (LLMRails action: validate_runnable_config)
@@ -21,7 +24,10 @@ normalized `WorkflowError` reporting node:
                                                                  |-- (parallel) -> retrieve_user_profile --┐
                                                                  `-- (parallel) -> retrieve_evaluation   --┼-> verify_retrievals
                                                                                                                   |-- fail -> log_workflow_error -> END
-                                                                                                                  `-- pass -> aggregate_user_context -> END
+                                                                                                                  `-- pass -> aggregate_user_context
+                                                                                                                                -> generate_response (LiteLLMGateway)
+                                                                                                                                     |-- fail -> log_workflow_error -> END
+                                                                                                                                     `-- pass -> END
 """
 
 from __future__ import annotations
@@ -48,6 +54,11 @@ from app.agents.states.orchestration_state import (
 )
 from app.agents.states.user_state import UserState
 from app.guardrails.nemo import NEMO_CONFIG_DIR, arun_rails, load_rails, run_rails
+from app.services.gateway.litellm import (
+    LiteLLMGateway,
+    RAGStructuredResponse,
+    StructuredOutputMethod,
+)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
@@ -63,6 +74,7 @@ NODE_RETRIEVE_USER_PROFILE = "retrieve_user_profile"
 NODE_RETRIEVE_EVALUATION = "retrieve_evaluation"
 NODE_VERIFY_RETRIEVALS = "verify_retrievals"
 NODE_AGGREGATE_USER_CONTEXT = "aggregate_user_context"
+NODE_GENERATE_RESPONSE = "generate_response"
 NODE_LOG_WORKFLOW_ERROR = "log_workflow_error"
 NODE_LOG_GUARDRAIL_ERROR = NODE_LOG_WORKFLOW_ERROR
 
@@ -132,15 +144,33 @@ def build_orchestration_graph(
     strict_jwt_format: Optional[bool] = None,
     entry_point: Optional[EntryPoint] = None,
     run_entry_point: bool = True,
+    llm_gateway: Optional[LiteLLMGateway] = None,
+    run_llm_generation: Optional[bool] = None,
+    system_prompt_name: Optional[str] = None,
+    user_prompt_name: Optional[str] = None,
+    response_schema: Optional[Any] = None,
+    structured_output_method: StructuredOutputMethod = "json_schema",
     error_log_path: Optional[Union[str, Path]] = None,
 ) -> StateGraph:
-    """Build the LangGraph `StateGraph(OrchestrationState)` backed directly by `LLMRails(rails_config)`."""
+    """Build the LangGraph `StateGraph(OrchestrationState)` backed by `LLMRails` and `LiteLLMGateway`."""
     rails_map = load_nemo_rails(
         nemo_config_dir=nemo_config_dir,
         required_sensitive_keys=required_sensitive_keys,
         strict_jwt_format=strict_jwt_format,
     )
     entry = entry_point or EntryPoint()
+    gateway = llm_gateway or LiteLLMGateway(
+        system_prompt_name=system_prompt_name or "rag_system",
+        user_prompt_name=user_prompt_name or "rag_answer",
+    )
+    should_run_llm = (
+        bool(run_llm_generation)
+        if run_llm_generation is not None
+        else (
+            llm_gateway is not None
+            or (entry.use_llm and gateway.has_configured_credentials())
+        )
+    )
     log_path = Path(error_log_path) if error_log_path is not None else DEFAULT_ERROR_LOG_PATH
 
     def _config_state_update(
@@ -462,6 +492,189 @@ def build_orchestration_graph(
         }
 
     # ------------------------------------------------------------------
+    # LLM Synthesis Node: generate_response via `LiteLLMGateway`
+    # ------------------------------------------------------------------
+
+    def _build_generation_variables(cur: OrchestrationState) -> Dict[str, Any]:
+        """Assemble prompt_config template variables from `handoff_state` and `OrchestrationState`."""
+        handoff = cur.handoff_state
+        query_text = (
+            (handoff.formulated_query or handoff.cleaned_query or handoff.raw_query)
+            if handoff is not None
+            else _extract_query(cur)
+        ).strip()
+
+        context_sections: List[str] = []
+        if cur.retrieved_context and cur.retrieved_context.strip():
+            context_sections.append(cur.retrieved_context.strip())
+
+        if handoff is not None:
+            user_state = handoff.user_state
+            if user_state.active_evaluations:
+                evals_joined = "; ".join(user_state.active_evaluations)
+                context_sections.append(
+                    f"User Profile ({user_state.name}) Active Evaluations: {evals_joined}"
+                )
+            if handoff.metadata_filters:
+                context_sections.append(f"Extracted Context Filters: {handoff.metadata_filters}")
+
+        resolved_context = "\n\n".join(context_sections) if context_sections else "No additional retrieved context provided."
+
+        variables: Dict[str, Any] = {
+            "question": query_text,
+            "query": query_text,
+            "context": resolved_context,
+        }
+        if handoff is not None and handoff.extracted_entities.audience:
+            variables["audience"] = handoff.extracted_entities.audience
+        if cur.prompt_variables:
+            variables.update(cur.prompt_variables)
+        return variables
+
+    def _generation_error_update(
+        cur: OrchestrationState,
+        exc: Exception,
+        config: Optional[RunnableConfig],
+    ) -> Dict[str, Any]:
+        err = build_workflow_error(
+            stage="generation",
+            source=NODE_GENERATE_RESPONSE,
+            code="llm_generation_failed",
+            message=str(exc) or "LiteLLM gateway failed across primary and fallback models.",
+            orchestration_status="generation_failed",
+            config=config,
+            user_id=cur.user_id,
+            details={
+                "exception_type": type(exc).__name__,
+                "primary_model": gateway.primary_model,
+                "fallback_models": list(gateway.fallback_models),
+                "routing_strategy": gateway.routing_strategy,
+                "query_preview": _extract_query(cur)[:200],
+            },
+        )
+        return {
+            "errors": [err],
+            "last_error": err,
+            "final_response": "Unable to generate a response right now. Please try again shortly.",
+            "orchestration_status": "generation_failed",
+            "node_errors": [f"{NODE_GENERATE_RESPONSE}: {err.message}"],
+        }
+
+    def _resolve_generation_prompts(cur: OrchestrationState) -> tuple[str, str]:
+        if response_schema is not None:
+            resolved_sys = (
+                system_prompt_name
+                or (
+                    cur.system_prompt_name
+                    if cur.system_prompt_name != "rag_system"
+                    else "structured_answer_system"
+                )
+            )
+            resolved_usr = (
+                user_prompt_name
+                or (
+                    cur.user_prompt_name
+                    if cur.user_prompt_name != "rag_answer"
+                    else "structured_answer"
+                )
+            )
+            return resolved_sys, resolved_usr
+        return (
+            system_prompt_name or cur.system_prompt_name or gateway.system_prompt_name,
+            user_prompt_name or cur.user_prompt_name or gateway.user_prompt_name,
+        )
+
+    def _generate_response_sync(
+        state: OrchestrationState,
+        config: Optional[RunnableConfig] = None,
+    ) -> Dict[str, Any]:
+        cur = _coerce_state(state)
+        if not should_run_llm:
+            return {"orchestration_status": "completed"}
+
+        resolved_sys, resolved_usr = _resolve_generation_prompts(cur)
+        variables = _build_generation_variables(cur)
+        try:
+            if response_schema is not None:
+                envelope = gateway.invoke_structured(
+                    response_schema,
+                    system_prompt_name=resolved_sys,
+                    user_prompt_name=resolved_usr,
+                    conversation_history=cur.conversation_history,
+                    method=structured_output_method,
+                    include_raw=True,
+                    config=config,
+                    **variables,
+                )
+                parsed = envelope["parsed"]
+                return {
+                    "final_response": gateway.format_structured_text(parsed),
+                    "structured_response": gateway.serialize_structured_output(parsed),
+                    "llm_metadata": envelope["metadata"],
+                    "orchestration_status": "completed",
+                }
+
+            ai_message = gateway.invoke(
+                system_prompt_name=resolved_sys,
+                user_prompt_name=resolved_usr,
+                conversation_history=cur.conversation_history,
+                config=config,
+                **variables,
+            )
+            return {
+                "final_response": gateway.extract_text(ai_message),
+                "llm_metadata": gateway.extract_response_metadata(ai_message),
+                "orchestration_status": "completed",
+            }
+        except Exception as exc:
+            return _generation_error_update(cur, exc, config)
+
+    async def _generate_response_async(
+        state: OrchestrationState,
+        config: Optional[RunnableConfig] = None,
+    ) -> Dict[str, Any]:
+        cur = _coerce_state(state)
+        if not should_run_llm:
+            return {"orchestration_status": "completed"}
+
+        resolved_sys, resolved_usr = _resolve_generation_prompts(cur)
+        variables = _build_generation_variables(cur)
+        try:
+            if response_schema is not None:
+                envelope = await gateway.ainvoke_structured(
+                    response_schema,
+                    system_prompt_name=resolved_sys,
+                    user_prompt_name=resolved_usr,
+                    conversation_history=cur.conversation_history,
+                    method=structured_output_method,
+                    include_raw=True,
+                    config=config,
+                    **variables,
+                )
+                parsed = envelope["parsed"]
+                return {
+                    "final_response": gateway.format_structured_text(parsed),
+                    "structured_response": gateway.serialize_structured_output(parsed),
+                    "llm_metadata": envelope["metadata"],
+                    "orchestration_status": "completed",
+                }
+
+            ai_message = await gateway.ainvoke(
+                system_prompt_name=resolved_sys,
+                user_prompt_name=resolved_usr,
+                conversation_history=cur.conversation_history,
+                config=config,
+                **variables,
+            )
+            return {
+                "final_response": gateway.extract_text(ai_message),
+                "llm_metadata": gateway.extract_response_metadata(ai_message),
+                "orchestration_status": "completed",
+            }
+        except Exception as exc:
+            return _generation_error_update(cur, exc, config)
+
+    # ------------------------------------------------------------------
     # Centralized, Uniform Error Reporting Node -> END
     # ------------------------------------------------------------------
 
@@ -500,6 +713,10 @@ def build_orchestration_graph(
         cur = _coerce_state(state)
         return "fail" if (cur.orchestration_status == "retrieval_failed" or cur.errors) else "pass"
 
+    def _route_after_generation(state: OrchestrationState) -> Literal["pass", "fail"]:
+        cur = _coerce_state(state)
+        return "fail" if (cur.orchestration_status == "generation_failed" or cur.errors) else "pass"
+
     graph = StateGraph(OrchestrationState)
     graph.add_node(NODE_VALIDATE_CONFIG, RunnableLambda(_validate_config_sync, afunc=_validate_config_async))
     graph.add_node(NODE_CHECK_INTENT, _make_query_node("intent_check"))
@@ -510,6 +727,10 @@ def build_orchestration_graph(
     graph.add_node(NODE_RETRIEVE_EVALUATION, RunnableLambda(_retrieve_evaluation_sync, afunc=_retrieve_evaluation_async))
     graph.add_node(NODE_VERIFY_RETRIEVALS, verify_retrievals)
     graph.add_node(NODE_AGGREGATE_USER_CONTEXT, aggregate_user_context)
+    graph.add_node(
+        NODE_GENERATE_RESPONSE,
+        RunnableLambda(_generate_response_sync, afunc=_generate_response_async),
+    )
     graph.add_node(NODE_LOG_WORKFLOW_ERROR, log_workflow_error)
 
     graph.add_edge(START, NODE_VALIDATE_CONFIG)
@@ -543,7 +764,12 @@ def build_orchestration_graph(
         _route_after_retrievals,
         {"pass": NODE_AGGREGATE_USER_CONTEXT, "fail": NODE_LOG_WORKFLOW_ERROR},
     )
-    graph.add_edge(NODE_AGGREGATE_USER_CONTEXT, END)
+    graph.add_edge(NODE_AGGREGATE_USER_CONTEXT, NODE_GENERATE_RESPONSE)
+    graph.add_conditional_edges(
+        NODE_GENERATE_RESPONSE,
+        _route_after_generation,
+        {"pass": END, "fail": NODE_LOG_WORKFLOW_ERROR},
+    )
     graph.add_edge(NODE_LOG_WORKFLOW_ERROR, END)
     return graph
 
@@ -609,8 +835,11 @@ __all__ = [
     "NODE_RETRIEVE_EVALUATION",
     "NODE_VERIFY_RETRIEVALS",
     "NODE_AGGREGATE_USER_CONTEXT",
+    "NODE_GENERATE_RESPONSE",
     "NODE_LOG_WORKFLOW_ERROR",
     "NODE_LOG_GUARDRAIL_ERROR",
+    "LiteLLMGateway",
+    "RAGStructuredResponse",
     "load_nemo_rails",
     "build_orchestration_graph",
     "compile_orchestration_graph",

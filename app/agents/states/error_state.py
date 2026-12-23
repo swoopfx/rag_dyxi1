@@ -29,6 +29,7 @@ OrchestrationStatus = Literal[
     "guardrail_failed",
     "entry_failed",
     "retrieval_failed",
+    "generation_failed",
     "completed",
 ]
 
@@ -37,6 +38,7 @@ ErrorStage = Literal[
     "guardrail",
     "entry_point",
     "retrieval",
+    "generation",
     "unknown",
 ]
 

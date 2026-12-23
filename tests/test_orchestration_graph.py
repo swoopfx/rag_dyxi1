@@ -32,6 +32,7 @@ from app.services.retreival.graph import (
     NODE_CHECK_INTENT,
     NODE_CHECK_JAILBREAK,
     NODE_CHECK_OFF_TOPIC,
+    NODE_GENERATE_RESPONSE,
     NODE_LOG_WORKFLOW_ERROR,
     NODE_PROCESS_ENTRY_POINT,
     NODE_RETRIEVE_EVALUATION,
@@ -381,6 +382,7 @@ def test_graph_mermaid_and_exported_png_image(tmp_path: Path):
         NODE_RETRIEVE_EVALUATION,
         NODE_VERIFY_RETRIEVALS,
         NODE_AGGREGATE_USER_CONTEXT,
+        NODE_GENERATE_RESPONSE,
         NODE_LOG_WORKFLOW_ERROR,
     ):
         assert node in mermaid

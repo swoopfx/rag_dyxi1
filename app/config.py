@@ -17,6 +17,7 @@ class Settings:
     GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
     OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
     ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY")
+    DEEPSEEK_API_KEY = os.getenv("DEEPSEEK_API_KEY")
     GROQ_API_KEY = os.getenv("GROQ_API_KEY")
     GROQ_FALLBACK_API_KEY = os.getenv("GROQ_FALLBACK_API_KEY")
     PORTKEY_API_KEY = os.getenv("PORTKEY_API_KEY")
@@ -129,6 +130,93 @@ class Settings:
     METADATA_EXTRACTION_MODEL = os.getenv("METADATA_EXTRACTION_MODEL", "gemini-3.1-flash-lite")
     METADATA_EXTRACTION_FALLBACK_MODEL = os.getenv("METADATA_EXTRACTION_FALLBACK_MODEL", "gemini-2.5-flash-lite")
     METADATA_EXTRACTION_CONCURRENCY = int(os.getenv("METADATA_EXTRACTION_CONCURRENCY", "8"))
+
+    # --- 10. Google Ingestion (Isolated GCS CLI Document Ingestion & Archival) ---
+    GOOGLE_INGESTION_PROJECT_ID = os.getenv("GOOGLE_INGESTION_PROJECT_ID") or os.getenv("GOOGLE_CLOUD_PROJECT")
+    GOOGLE_INGESTION_SOURCE_URI = os.getenv("GOOGLE_INGESTION_SOURCE_URI", "")
+    GOOGLE_INGESTION_BUCKET = os.getenv("GOOGLE_INGESTION_BUCKET", "")
+    GOOGLE_INGESTION_SOURCE_PREFIX = os.getenv("GOOGLE_INGESTION_SOURCE_PREFIX", "incoming")
+    GOOGLE_INGESTION_ARCHIVE_URI = os.getenv("GOOGLE_INGESTION_ARCHIVE_URI", "")
+    GOOGLE_INGESTION_ARCHIVE_BUCKET = os.getenv("GOOGLE_INGESTION_ARCHIVE_BUCKET", "")
+    GOOGLE_INGESTION_ARCHIVE_PREFIX = os.getenv("GOOGLE_INGESTION_ARCHIVE_PREFIX", "archive")
+    GOOGLE_INGESTION_BACKEND = os.getenv("GOOGLE_INGESTION_BACKEND", "auto").strip().lower() or "auto"
+    GOOGLE_INGESTION_GCLOUD_BIN = os.getenv("GOOGLE_INGESTION_GCLOUD_BIN", "gcloud")
+    GOOGLE_INGESTION_IMPERSONATE_SERVICE_ACCOUNT = os.getenv("GOOGLE_INGESTION_IMPERSONATE_SERVICE_ACCOUNT", "")
+    GOOGLE_INGESTION_CREDENTIALS_PATH = (
+        os.getenv("GOOGLE_INGESTION_CREDENTIALS_PATH") or os.getenv("GOOGLE_APPLICATION_CREDENTIALS")
+    )
+    GOOGLE_INGESTION_STAGING_DIR = os.getenv("GOOGLE_INGESTION_STAGING_DIR", "")
+    GOOGLE_INGESTION_KEEP_STAGED_FILES = (
+        os.getenv("GOOGLE_INGESTION_KEEP_STAGED_FILES", "false").lower() in ("true", "1", "yes")
+    )
+    GOOGLE_INGESTION_RECURSIVE = (
+        os.getenv("GOOGLE_INGESTION_RECURSIVE", "true").lower() in ("true", "1", "yes")
+    )
+    GOOGLE_INGESTION_VERIFY_VECTORS_BEFORE_ARCHIVE = (
+        os.getenv("GOOGLE_INGESTION_VERIFY_VECTORS_BEFORE_ARCHIVE", "true").lower() in ("true", "1", "yes")
+    )
+    GOOGLE_INGESTION_DRY_RUN = (
+        os.getenv("GOOGLE_INGESTION_DRY_RUN", "false").lower() in ("true", "1", "yes")
+    )
+    GOOGLE_INGESTION_FAIL_FAST = (
+        os.getenv("GOOGLE_INGESTION_FAIL_FAST", "false").lower() in ("true", "1", "yes")
+    )
+
+    # --- 11. LiteLLM Gateway & Fallback Routing Configuration ---
+    LITELLM_PRIMARY_MODEL = os.getenv("LITELLM_PRIMARY_MODEL", "gemini/gemini-3.5-flash-lite").strip()
+    LITELLM_FALLBACK_MODEL_1 = os.getenv("LITELLM_FALLBACK_MODEL_1", "gpt-6-luna").strip()
+    LITELLM_FALLBACK_MODEL_2 = os.getenv("LITELLM_FALLBACK_MODEL_2", "deepseek/deepseek-v4-flash").strip()
+    _RAW_LITELLM_FALLBACK_MODELS = os.getenv("LITELLM_FALLBACK_MODELS", "").strip()
+    LITELLM_FALLBACK_MODELS = (
+        [m.strip() for m in _RAW_LITELLM_FALLBACK_MODELS.split(",") if m.strip()]
+        if _RAW_LITELLM_FALLBACK_MODELS
+        else [m for m in (LITELLM_FALLBACK_MODEL_1, LITELLM_FALLBACK_MODEL_2) if m]
+    )
+    LITELLM_ROUTING_STRATEGY = os.getenv("LITELLM_ROUTING_STRATEGY", "least-busy").strip() or "least-busy"
+    LITELLM_TIMEOUT_SECONDS = float(os.getenv("LITELLM_TIMEOUT_SECONDS", "30.0"))
+    LITELLM_NUM_RETRIES = int(os.getenv("LITELLM_NUM_RETRIES", "2"))
+    LITELLM_ALLOWED_FAILS = int(os.getenv("LITELLM_ALLOWED_FAILS", "1"))
+    LITELLM_COOLDOWN_TIME = float(os.getenv("LITELLM_COOLDOWN_TIME", "60.0"))
+    LITELLM_TEMPERATURE = float(os.getenv("LITELLM_TEMPERATURE", "0.2"))
+    LITELLM_MAX_TOKENS = (
+        int(os.getenv("LITELLM_MAX_TOKENS"))
+        if os.getenv("LITELLM_MAX_TOKENS")
+        else None
+    )
+
+    def get_litellm_primary_model(self) -> str:
+        """Return the configured primary LiteLLM model name loaded from `.env`."""
+        return str(self.LITELLM_PRIMARY_MODEL or "").strip()
+
+    def get_litellm_fallback_models(self) -> list[str]:
+        """Return the configured fallback LiteLLM model names loaded from `.env`."""
+        if self.LITELLM_FALLBACK_MODELS:
+            return [str(m).strip() for m in self.LITELLM_FALLBACK_MODELS if str(m).strip()]
+        return [
+            str(m).strip()
+            for m in (self.LITELLM_FALLBACK_MODEL_1, self.LITELLM_FALLBACK_MODEL_2)
+            if m and str(m).strip()
+        ]
+
+    def get_litellm_api_key(self, model_name: str) -> Optional[str]:
+        """Resolve the `.env` provider API key for a LiteLLM model identifier via `Settings`."""
+        lower = str(model_name or "").strip().lower()
+        if lower.startswith("gemini/") or "gemini" in lower:
+            return self.GEMINI_API_KEY
+        if lower.startswith("deepseek/") or "deepseek" in lower:
+            return self.DEEPSEEK_API_KEY
+        if (
+            lower.startswith("openai/")
+            or lower.startswith("gpt-")
+            or lower.startswith("o1")
+            or lower.startswith("o3")
+        ):
+            return self.OPENAI_API_KEY
+        if lower.startswith("anthropic/") or "claude" in lower:
+            return self.ANTHROPIC_API_KEY
+        if lower.startswith("groq/"):
+            return self.GROQ_API_KEY
+        return None
 
     def get_mysql_url(self, database_name: Optional[str] = None) -> str:
         """Construct a standardized SQLAlchemy MySQL connection URL with pymysql."""
