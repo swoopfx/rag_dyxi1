@@ -584,6 +584,34 @@ def build_orchestration_graph(
             user_prompt_name or cur.user_prompt_name or gateway.user_prompt_name,
         )
 
+    def _build_generation_call_kwargs(
+        cur: OrchestrationState,
+        config: Optional[RunnableConfig],
+    ) -> Dict[str, Any]:
+        resolved_sys, resolved_usr = _resolve_generation_prompts(cur)
+        return {
+            "system_prompt_name": resolved_sys,
+            "user_prompt_name": resolved_usr,
+            "conversation_history": cur.conversation_history,
+            "config": config,
+            **_build_generation_variables(cur),
+        }
+
+    def _generation_success_update(result: Any) -> Dict[str, Any]:
+        if response_schema is not None:
+            parsed = result["parsed"]
+            return {
+                "final_response": gateway.format_structured_text(parsed),
+                "structured_response": gateway.serialize_structured_output(parsed),
+                "llm_metadata": result["metadata"],
+                "orchestration_status": "completed",
+            }
+        return {
+            "final_response": gateway.extract_text(result),
+            "llm_metadata": gateway.extract_response_metadata(result),
+            "orchestration_status": "completed",
+        }
+
     def _generate_response_sync(
         state: OrchestrationState,
         config: Optional[RunnableConfig] = None,
@@ -592,40 +620,18 @@ def build_orchestration_graph(
         if not should_run_llm:
             return {"orchestration_status": "completed"}
 
-        resolved_sys, resolved_usr = _resolve_generation_prompts(cur)
-        variables = _build_generation_variables(cur)
+        call_kwargs = _build_generation_call_kwargs(cur, config)
         try:
             if response_schema is not None:
-                envelope = gateway.invoke_structured(
+                result = gateway.invoke_structured(
                     response_schema,
-                    system_prompt_name=resolved_sys,
-                    user_prompt_name=resolved_usr,
-                    conversation_history=cur.conversation_history,
                     method=structured_output_method,
                     include_raw=True,
-                    config=config,
-                    **variables,
+                    **call_kwargs,
                 )
-                parsed = envelope["parsed"]
-                return {
-                    "final_response": gateway.format_structured_text(parsed),
-                    "structured_response": gateway.serialize_structured_output(parsed),
-                    "llm_metadata": envelope["metadata"],
-                    "orchestration_status": "completed",
-                }
-
-            ai_message = gateway.invoke(
-                system_prompt_name=resolved_sys,
-                user_prompt_name=resolved_usr,
-                conversation_history=cur.conversation_history,
-                config=config,
-                **variables,
-            )
-            return {
-                "final_response": gateway.extract_text(ai_message),
-                "llm_metadata": gateway.extract_response_metadata(ai_message),
-                "orchestration_status": "completed",
-            }
+            else:
+                result = gateway.invoke(**call_kwargs)
+            return _generation_success_update(result)
         except Exception as exc:
             return _generation_error_update(cur, exc, config)
 
@@ -637,40 +643,18 @@ def build_orchestration_graph(
         if not should_run_llm:
             return {"orchestration_status": "completed"}
 
-        resolved_sys, resolved_usr = _resolve_generation_prompts(cur)
-        variables = _build_generation_variables(cur)
+        call_kwargs = _build_generation_call_kwargs(cur, config)
         try:
             if response_schema is not None:
-                envelope = await gateway.ainvoke_structured(
+                result = await gateway.ainvoke_structured(
                     response_schema,
-                    system_prompt_name=resolved_sys,
-                    user_prompt_name=resolved_usr,
-                    conversation_history=cur.conversation_history,
                     method=structured_output_method,
                     include_raw=True,
-                    config=config,
-                    **variables,
+                    **call_kwargs,
                 )
-                parsed = envelope["parsed"]
-                return {
-                    "final_response": gateway.format_structured_text(parsed),
-                    "structured_response": gateway.serialize_structured_output(parsed),
-                    "llm_metadata": envelope["metadata"],
-                    "orchestration_status": "completed",
-                }
-
-            ai_message = await gateway.ainvoke(
-                system_prompt_name=resolved_sys,
-                user_prompt_name=resolved_usr,
-                conversation_history=cur.conversation_history,
-                config=config,
-                **variables,
-            )
-            return {
-                "final_response": gateway.extract_text(ai_message),
-                "llm_metadata": gateway.extract_response_metadata(ai_message),
-                "orchestration_status": "completed",
-            }
+            else:
+                result = await gateway.ainvoke(**call_kwargs)
+            return _generation_success_update(result)
         except Exception as exc:
             return _generation_error_update(cur, exc, config)
 

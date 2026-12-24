@@ -1,17 +1,12 @@
-"""LiteLLM Gateway class using LangChain (`ChatLiteLLMRouter`) with least-busy fallback routing.
+"""LiteLLM Gateway using LangChain (`ChatLiteLLMRouter`) with least-busy fallback routing.
 
 Routes LLM chat completions through `litellm.Router` wrapped by `langchain_litellm.ChatLiteLLMRouter`:
-- Model names (`LITELLM_PRIMARY_MODEL`, `LITELLM_FALLBACK_MODEL_1`, `LITELLM_FALLBACK_MODEL_2` /
-  `LITELLM_FALLBACK_MODELS`), routing parameters (`LITELLM_ROUTING_STRATEGY`, retries, cooldown,
-  timeout, temperature), and provider API keys (`GEMINI_API_KEY`, `OPENAI_API_KEY`,
-  `DEEPSEEK_API_KEY`, etc.) are loaded from `.env` strictly through `app.config.settings`.
-- Primary model group (`"primary"`): configured via `settings.LITELLM_PRIMARY_MODEL`
-  (default: `gemini/gemini-3.5-flash-lite`).
-- Fallback model group (`"fallback"`): configured via `settings.LITELLM_FALLBACK_MODELS`
-  (defaults: `gpt-6-luna` and `deepseek/deepseek-v4-flash`), operating on `"least-busy"` routing
-  strategy so fallback traffic is load-balanced across the least-busy fallback deployment whenever
-  the primary deployment fails or is rate-limited.
-- System and user prompts are resolved and rendered from `app.prompt_config.prompt_config`.
+- Model names, routing settings, and provider API keys are loaded from `.env` via `app.config.settings`.
+- Primary group (`"primary"`): `settings.LITELLM_PRIMARY_MODEL` (`gemini/gemini-3.5-flash-lite`).
+- Fallback group (`"fallback"`): `settings.LITELLM_FALLBACK_MODELS` (`gpt-6-luna`,
+  `deepseek/deepseek-v4-flash`) load-balanced under `routing_strategy="least-busy"`.
+- System and user `PromptTemplate` instances are resolved from `app.prompt_config` and converted
+  via `PromptTemplate.to_langchain()` for LangChain chains and structured outputs.
 
 Defined here in `app/services/gateway/litellm.py` and wired into `app/services/retreival/graph.py`.
 """
@@ -19,7 +14,7 @@ Defined here in `app/services/gateway/litellm.py` and wired into `app/services/r
 from __future__ import annotations
 
 import json
-from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Tuple, Type, TypeVar, Union, overload
+from typing import Any, Dict, List, Literal, Mapping, Optional, Sequence, Tuple, Type, TypeVar, Union
 
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 from langchain_core.prompts import (
@@ -42,6 +37,7 @@ from app import observe_block as _logfire_span
 from app.config import Settings, settings
 from app.prompt_config import (
     PromptConfig,
+    PromptRole,
     PromptTemplate,
     RenderedPromptPair,
     describe_output_schema,
@@ -56,10 +52,7 @@ PromptSpec = Union[str, PromptTemplate]
 class RAGStructuredResponse(BaseModel):
     """Default Pydantic structured output schema for grounded RAG answers via `LiteLLMGateway`."""
 
-    answer: str = Field(
-        ...,
-        description="Direct, evidence-grounded answer addressing the user's question.",
-    )
+    answer: str = Field(..., description="Direct, evidence-grounded answer addressing the user's question.")
     key_strategies: List[str] = Field(
         default_factory=list,
         description="Actionable pedagogical, sensory, or support strategies drawn from the context.",
@@ -94,12 +87,6 @@ FALLBACK_MODEL_GROUP = "fallback"
 DEFAULT_PRIMARY_MODEL: str = settings.get_litellm_primary_model()
 DEFAULT_FALLBACK_MODELS: Tuple[str, ...] = tuple(settings.get_litellm_fallback_models())
 DEFAULT_ROUTING_STRATEGY: str = settings.LITELLM_ROUTING_STRATEGY
-DEFAULT_TIMEOUT_SECONDS: float = float(settings.LITELLM_TIMEOUT_SECONDS)
-DEFAULT_NUM_RETRIES: int = int(settings.LITELLM_NUM_RETRIES)
-DEFAULT_ALLOWED_FAILS: int = int(settings.LITELLM_ALLOWED_FAILS)
-DEFAULT_COOLDOWN_TIME: float = float(settings.LITELLM_COOLDOWN_TIME)
-DEFAULT_TEMPERATURE: float = float(settings.LITELLM_TEMPERATURE)
-DEFAULT_MAX_TOKENS: Optional[int] = settings.LITELLM_MAX_TOKENS
 
 _MODEL_ALIASES: Dict[str, str] = {
     "gemini-3.5-flas-lite": "gemini/gemini-3.5-flash-lite",
@@ -131,69 +118,20 @@ def _slugify_model_id(prefix: str, model_name: str) -> str:
     return f"{prefix}-{slug}"
 
 
-def _resolve_provider_api_key(
-    model_name: str,
-    *,
-    app_settings: Settings = settings,
-    gemini_api_key: Optional[str] = None,
-    openai_api_key: Optional[str] = None,
-    deepseek_api_key: Optional[str] = None,
-    anthropic_api_key: Optional[str] = None,
-    groq_api_key: Optional[str] = None,
-) -> Optional[str]:
-    """Resolve the provider API key from explicit overrides or `.env` via `app.config.settings`."""
+def _infer_provider(model_name: str) -> Optional[str]:
+    """Map a LiteLLM model identifier to its canonical provider key."""
     lower = model_name.lower()
-    if (lower.startswith("gemini/") or "gemini" in lower) and gemini_api_key:
-        return gemini_api_key
-    if (lower.startswith("deepseek/") or "deepseek" in lower) and deepseek_api_key:
-        return deepseek_api_key
-    if (
-        lower.startswith("openai/")
-        or lower.startswith("gpt-")
-        or lower.startswith("o1")
-        or lower.startswith("o3")
-    ) and openai_api_key:
-        return openai_api_key
-    if (lower.startswith("anthropic/") or "claude" in lower) and anthropic_api_key:
-        return anthropic_api_key
-    if lower.startswith("groq/") and groq_api_key:
-        return groq_api_key
-
-    # Delegate all `.env`-backed key lookups to `app.config.settings`.
-    if hasattr(app_settings, "get_litellm_api_key"):
-        return app_settings.get_litellm_api_key(model_name)
-
     if lower.startswith("gemini/") or "gemini" in lower:
-        return getattr(app_settings, "GEMINI_API_KEY", None)
+        return "gemini"
     if lower.startswith("deepseek/") or "deepseek" in lower:
-        return getattr(app_settings, "DEEPSEEK_API_KEY", None)
-    if lower.startswith("openai/") or lower.startswith("gpt-"):
-        return getattr(app_settings, "OPENAI_API_KEY", None)
+        return "deepseek"
+    if lower.startswith(("openai/", "gpt-", "o1", "o3")):
+        return "openai"
     if lower.startswith("anthropic/") or "claude" in lower:
-        return getattr(app_settings, "ANTHROPIC_API_KEY", None)
+        return "anthropic"
     if lower.startswith("groq/"):
-        return getattr(app_settings, "GROQ_API_KEY", None)
+        return "groq"
     return None
-
-
-def _coerce_message_text(message: Any) -> str:
-    """Extract plain text content from a LangChain message or content block list."""
-    content = getattr(message, "content", message)
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts: List[str] = []
-        for block in content:
-            if isinstance(block, str):
-                parts.append(block)
-            elif isinstance(block, Mapping):
-                text = block.get("text") or block.get("content")
-                if text is not None:
-                    parts.append(str(text))
-            else:
-                parts.append(str(block))
-        return "\n".join(p for p in parts if p).strip()
-    return str(content or "")
 
 
 # ==============================================================================
@@ -202,19 +140,7 @@ def _coerce_message_text(message: Any) -> str:
 
 
 class LiteLLMGateway:
-    """LangChain-backed LiteLLM gateway with primary model and least-busy fallback pool.
-
-    What: Reads model names, routing parameters, and API keys from `.env` through
-        `app.config.settings`, then configures a `litellm.Router` wrapped by
-        `langchain_litellm.ChatLiteLLMRouter`. The primary model (`LITELLM_PRIMARY_MODEL`)
-        serves the `"primary"` group while fallback models (`LITELLM_FALLBACK_MODEL_1`,
-        `LITELLM_FALLBACK_MODEL_2` / `LITELLM_FALLBACK_MODELS`) share the `"fallback"`
-        group under LiteLLM's `"least-busy"` routing strategy. System and user prompts
-        are resolved and rendered through `app.prompt_config.prompt_config`.
-    Who: Defined in `app/services/gateway/litellm.py` and instantiated/executed inside
-        `app/services/retreival/graph.py` (`generate_response` node) as well as any
-        downstream RAG synthesis node.
-    """
+    """LangChain-backed LiteLLM gateway with primary model and least-busy fallback pool."""
 
     def __init__(
         self,
@@ -248,12 +174,10 @@ class LiteLLMGateway:
     ) -> None:
         self.app_settings: Settings = app_settings if app_settings is not None else settings
 
-        configured_primary = (
-            primary_model
-            if primary_model is not None
-            else self.app_settings.get_litellm_primary_model()
+        raw_primary = (
+            primary_model if primary_model is not None else self.app_settings.get_litellm_primary_model()
         )
-        self.primary_model = normalize_litellm_model_name(configured_primary)
+        self.primary_model = normalize_litellm_model_name(raw_primary)
 
         raw_fallbacks = (
             self.app_settings.get_litellm_fallback_models()
@@ -261,7 +185,7 @@ class LiteLLMGateway:
             else fallback_models
         )
         self.fallback_models: Tuple[str, ...] = tuple(
-            normalize_litellm_model_name(model) for model in raw_fallbacks if str(model).strip()
+            normalize_litellm_model_name(m) for m in raw_fallbacks if str(m).strip()
         )
         self.routing_strategy = (
             str(
@@ -274,63 +198,36 @@ class LiteLLMGateway:
         self.primary_group = str(primary_group).strip() or PRIMARY_MODEL_GROUP
         self.fallback_group = str(fallback_group).strip() or FALLBACK_MODEL_GROUP
 
-        self.prompt_registry: PromptConfig = (
-            prompt_registry if prompt_registry is not None else prompt_config
-        )
-        self.system_prompt: PromptSpec = (
-            system_prompt if system_prompt is not None else system_prompt_name
-        )
-        self.user_prompt: PromptSpec = (
-            user_prompt if user_prompt is not None else user_prompt_name
-        )
-        self.system_prompt_name: str = (
-            self.system_prompt.name
-            if isinstance(self.system_prompt, PromptTemplate)
-            else str(self.system_prompt)
-        )
-        self.user_prompt_name: str = (
-            self.user_prompt.name
-            if isinstance(self.user_prompt, PromptTemplate)
-            else str(self.user_prompt)
-        )
+        self.prompt_registry: PromptConfig = prompt_registry if prompt_registry is not None else prompt_config
+        self.system_prompt: PromptSpec = system_prompt if system_prompt is not None else system_prompt_name
+        self.user_prompt: PromptSpec = user_prompt if user_prompt is not None else user_prompt_name
+        self.system_prompt_name: str = self._prompt_label(self.system_prompt)
+        self.user_prompt_name: str = self._prompt_label(self.user_prompt)
 
         self.temperature = (
-            float(self.app_settings.LITELLM_TEMPERATURE)
-            if temperature is None
-            else float(temperature)
+            float(self.app_settings.LITELLM_TEMPERATURE) if temperature is None else float(temperature)
         )
-        self.max_tokens = (
-            self.app_settings.LITELLM_MAX_TOKENS
-            if max_tokens is None
-            else int(max_tokens)
-        )
-        self.timeout = (
-            float(self.app_settings.LITELLM_TIMEOUT_SECONDS)
-            if timeout is None
-            else float(timeout)
-        )
-        self.num_retries = (
-            int(self.app_settings.LITELLM_NUM_RETRIES)
-            if num_retries is None
-            else int(num_retries)
-        )
+        self.max_tokens = self.app_settings.LITELLM_MAX_TOKENS if max_tokens is None else int(max_tokens)
+        self.timeout = float(self.app_settings.LITELLM_TIMEOUT_SECONDS) if timeout is None else float(timeout)
+        self.num_retries = int(self.app_settings.LITELLM_NUM_RETRIES) if num_retries is None else int(num_retries)
         self.allowed_fails = (
-            int(self.app_settings.LITELLM_ALLOWED_FAILS)
-            if allowed_fails is None
-            else int(allowed_fails)
+            int(self.app_settings.LITELLM_ALLOWED_FAILS) if allowed_fails is None else int(allowed_fails)
         )
         self.cooldown_time = (
-            float(self.app_settings.LITELLM_COOLDOWN_TIME)
-            if cooldown_time is None
-            else float(cooldown_time)
+            float(self.app_settings.LITELLM_COOLDOWN_TIME) if cooldown_time is None else float(cooldown_time)
         )
 
-        self._gemini_api_key = gemini_api_key
-        self._openai_api_key = openai_api_key
-        self._deepseek_api_key = deepseek_api_key
-        self._anthropic_api_key = anthropic_api_key
-        self._groq_api_key = groq_api_key
-
+        self._api_key_overrides: Dict[str, str] = {
+            provider: key
+            for provider, key in (
+                ("gemini", gemini_api_key),
+                ("openai", openai_api_key),
+                ("deepseek", deepseek_api_key),
+                ("anthropic", anthropic_api_key),
+                ("groq", groq_api_key),
+            )
+            if key
+        }
         self._router: Optional[Any] = router
         self._chat_model: Optional[Any] = chat_model
         self._router_kwargs: Dict[str, Any] = dict(router_kwargs or {})
@@ -341,59 +238,35 @@ class LiteLLMGateway:
     # ------------------------------------------------------------------
 
     def _resolve_api_key(self, model_name: str) -> Optional[str]:
-        """Resolve API key for `model_name` via constructor override or `self.app_settings`."""
-        return _resolve_provider_api_key(
-            model_name,
-            app_settings=self.app_settings,
-            gemini_api_key=self._gemini_api_key,
-            openai_api_key=self._openai_api_key,
-            deepseek_api_key=self._deepseek_api_key,
-            anthropic_api_key=self._anthropic_api_key,
-            groq_api_key=self._groq_api_key,
-        )
+        """Resolve provider API key from explicit overrides or `.env` via `app.config.settings`."""
+        provider = _infer_provider(model_name)
+        if provider and provider in self._api_key_overrides:
+            return self._api_key_overrides[provider]
+        return self.app_settings.get_litellm_api_key(model_name)
+
+    def _build_deployment(self, group: str, id_prefix: str, model_name: str) -> Dict[str, Any]:
+        params: Dict[str, Any] = {"model": model_name}
+        api_key = self._resolve_api_key(model_name)
+        if api_key:
+            params["api_key"] = api_key
+        return {
+            "model_name": group,
+            "litellm_params": params,
+            "model_info": {"id": _slugify_model_id(id_prefix, model_name)},
+        }
 
     def build_model_list(self) -> List[Dict[str, Any]]:
         """Build the LiteLLM Router `model_list` separating primary and least-busy fallback pools."""
-        deployments: List[Dict[str, Any]] = []
-
-        primary_params: Dict[str, Any] = {"model": self.primary_model}
-        primary_key = self._resolve_api_key(self.primary_model)
-        if primary_key:
-            primary_params["api_key"] = primary_key
-
-        deployments.append(
-            {
-                "model_name": self.primary_group,
-                "litellm_params": primary_params,
-                "model_info": {
-                    "id": _slugify_model_id("primary", self.primary_model),
-                },
-            }
+        deployments = [self._build_deployment(self.primary_group, "primary", self.primary_model)]
+        deployments.extend(
+            self._build_deployment(self.fallback_group, "fallback", fb_model)
+            for fb_model in self.fallback_models
         )
-
-        for fallback_model in self.fallback_models:
-            fb_params: Dict[str, Any] = {"model": fallback_model}
-            fb_key = self._resolve_api_key(fallback_model)
-            if fb_key:
-                fb_params["api_key"] = fb_key
-
-            deployments.append(
-                {
-                    "model_name": self.fallback_group,
-                    "litellm_params": fb_params,
-                    "model_info": {
-                        "id": _slugify_model_id("fallback", fallback_model),
-                    },
-                }
-            )
-
         return deployments
 
     def build_fallbacks(self) -> List[Dict[str, List[str]]]:
         """Build the LiteLLM Router fallback map from the primary group to the fallback pool."""
-        if not self.fallback_models:
-            return []
-        return [{self.primary_group: [self.fallback_group]}]
+        return [{self.primary_group: [self.fallback_group]}] if self.fallback_models else []
 
     def build_router(self) -> Any:
         """Instantiate `litellm.Router` configured with `least-busy` fallback routing."""
@@ -407,8 +280,8 @@ class LiteLLMGateway:
             "allowed_fails": self.allowed_fails,
             "cooldown_time": self.cooldown_time,
             "timeout": self.timeout,
+            **self._router_kwargs,
         }
-        kwargs.update(self._router_kwargs)
         return Router(**kwargs)
 
     @property
@@ -426,10 +299,10 @@ class LiteLLMGateway:
             "router": self.router,
             "model": self.primary_group,
             "temperature": self.temperature,
+            **self._chat_model_kwargs,
         }
         if self.max_tokens is not None:
-            kwargs["max_tokens"] = self.max_tokens
-        kwargs.update(self._chat_model_kwargs)
+            kwargs.setdefault("max_tokens", self.max_tokens)
         return ChatLiteLLMRouter(**kwargs)
 
     @property
@@ -441,14 +314,29 @@ class LiteLLMGateway:
 
     def has_configured_credentials(self) -> bool:
         """Return True when at least one configured primary/fallback provider key is available."""
-        for model in (self.primary_model, *self.fallback_models):
-            if self._resolve_api_key(model):
-                return True
-        return False
+        return any(self._resolve_api_key(m) for m in (self.primary_model, *self.fallback_models))
 
     # ------------------------------------------------------------------
     # Prompt Resolution via `PromptTemplate` in `app/prompt_config.py`
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _prompt_label(spec: PromptSpec) -> str:
+        return spec.name if isinstance(spec, PromptTemplate) else str(spec)
+
+    def _resolve_template(
+        self,
+        role: PromptRole,
+        prompt: Optional[PromptSpec],
+        prompt_name: Optional[str],
+    ) -> PromptTemplate:
+        default_spec = self.system_prompt if role == "system" else self.user_prompt
+        target: PromptSpec = (
+            prompt if prompt is not None else (prompt_name if prompt_name is not None else default_spec)
+        )
+        if isinstance(target, PromptTemplate):
+            return target
+        return self.prompt_registry.get_template(str(target), role=role)
 
     def resolve_system_template(
         self,
@@ -457,14 +345,7 @@ class LiteLLMGateway:
         system_prompt_name: Optional[str] = None,
     ) -> PromptTemplate:
         """Resolve a system `PromptTemplate` from an explicit `PromptTemplate` or `prompt_config` name."""
-        target: PromptSpec = (
-            system_prompt
-            if system_prompt is not None
-            else (system_prompt_name if system_prompt_name is not None else self.system_prompt)
-        )
-        if isinstance(target, PromptTemplate):
-            return target
-        return self.prompt_registry.get_system_prompt(str(target))
+        return self._resolve_template("system", system_prompt, system_prompt_name)
 
     def resolve_user_template(
         self,
@@ -473,14 +354,7 @@ class LiteLLMGateway:
         user_prompt_name: Optional[str] = None,
     ) -> PromptTemplate:
         """Resolve a user `PromptTemplate` from an explicit `PromptTemplate` or `prompt_config` name."""
-        target: PromptSpec = (
-            user_prompt
-            if user_prompt is not None
-            else (user_prompt_name if user_prompt_name is not None else self.user_prompt)
-        )
-        if isinstance(target, PromptTemplate):
-            return target
-        return self.prompt_registry.get_user_prompt(str(target))
+        return self._resolve_template("user", user_prompt, user_prompt_name)
 
     def build_chat_prompt_template(
         self,
@@ -494,35 +368,18 @@ class LiteLLMGateway:
         include_history: bool = False,
         history_variable: str = "conversation_history",
     ) -> ChatPromptTemplate:
-        """Convert system & user `PromptTemplate` instances from `prompt_config.py` into a LangChain `ChatPromptTemplate`.
-
-        Uses `PromptTemplate.partial(...)` for per-role pre-bound variables and
-        `PromptTemplate.to_langchain()` wrapped in `SystemMessagePromptTemplate`
-        and `HumanMessagePromptTemplate` so variables embedded in both system and
-        user prompts remain first-class LangChain inputs with defaults preserved.
-        """
-        sys_tpl = self.resolve_system_template(
-            system_prompt, system_prompt_name=system_prompt_name
-        )
-        usr_tpl = self.resolve_user_template(
-            user_prompt, user_prompt_name=user_prompt_name
-        )
-
+        """Convert system & user `PromptTemplate` instances into a LangChain `ChatPromptTemplate`."""
+        sys_tpl = self.resolve_system_template(system_prompt, system_prompt_name=system_prompt_name)
+        usr_tpl = self.resolve_user_template(user_prompt, user_prompt_name=user_prompt_name)
         if system_variables:
             sys_tpl = sys_tpl.partial(system_variables)
         if user_variables:
             usr_tpl = usr_tpl.partial(user_variables)
 
-        prompt_messages: List[Any] = [
-            SystemMessagePromptTemplate(prompt=sys_tpl.to_langchain()),
-        ]
+        prompt_messages: List[Any] = [SystemMessagePromptTemplate(prompt=sys_tpl.to_langchain())]
         if include_history:
-            prompt_messages.append(
-                MessagesPlaceholder(variable_name=history_variable, optional=True)
-            )
-        prompt_messages.append(
-            HumanMessagePromptTemplate(prompt=usr_tpl.to_langchain()),
-        )
+            prompt_messages.append(MessagesPlaceholder(variable_name=history_variable, optional=True))
+        prompt_messages.append(HumanMessagePromptTemplate(prompt=usr_tpl.to_langchain()))
         return ChatPromptTemplate.from_messages(prompt_messages)
 
     def render_prompts(
@@ -542,21 +399,10 @@ class LiteLLMGateway:
         if rendered_prompts is not None:
             return rendered_prompts
 
-        sys_tpl = self.resolve_system_template(
-            system_prompt, system_prompt_name=system_prompt_name
-        )
-        usr_tpl = self.resolve_user_template(
-            user_prompt, user_prompt_name=user_prompt_name
-        )
-
-        sys_vars: Dict[str, Any] = dict(shared_variables)
-        if system_variables:
-            sys_vars.update(system_variables)
-
-        usr_vars: Dict[str, Any] = dict(shared_variables)
-        if user_variables:
-            usr_vars.update(user_variables)
-
+        sys_tpl = self.resolve_system_template(system_prompt, system_prompt_name=system_prompt_name)
+        usr_tpl = self.resolve_user_template(user_prompt, user_prompt_name=user_prompt_name)
+        sys_vars = {**shared_variables, **(system_variables or {})}
+        usr_vars = {**shared_variables, **(user_variables or {})}
         return RenderedPromptPair(
             system=sys_tpl.format(sys_vars, strict=strict),
             user=usr_tpl.format(usr_vars, strict=strict),
@@ -589,12 +435,11 @@ class LiteLLMGateway:
             **shared_variables,
         )
         messages: List[BaseMessage] = [SystemMessage(content=pair.system)]
-        if conversation_history:
-            for turn in conversation_history:
-                if isinstance(turn, BaseMessage):
-                    messages.append(turn)
-                elif isinstance(turn, str) and turn.strip():
-                    messages.append(HumanMessage(content=turn.strip()))
+        for turn in conversation_history or ():
+            if isinstance(turn, BaseMessage):
+                messages.append(turn)
+            elif isinstance(turn, str) and turn.strip():
+                messages.append(HumanMessage(content=turn.strip()))
         messages.append(HumanMessage(content=pair.user))
         return messages
 
@@ -610,18 +455,20 @@ class LiteLLMGateway:
         include_history: bool = False,
         history_variable: str = "conversation_history",
     ) -> Runnable:
-        """Create a LangChain LCEL runnable (`ChatPromptTemplate | ChatLiteLLMRouter`) built via `PromptTemplate.to_langchain()`."""
-        chat_prompt = self.build_chat_prompt_template(
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
-            system_prompt_name=system_prompt_name,
-            user_prompt_name=user_prompt_name,
-            system_variables=system_variables,
-            user_variables=user_variables,
-            include_history=include_history,
-            history_variable=history_variable,
+        """Create a LangChain LCEL runnable (`ChatPromptTemplate | ChatLiteLLMRouter`)."""
+        return (
+            self.build_chat_prompt_template(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                system_prompt_name=system_prompt_name,
+                user_prompt_name=user_prompt_name,
+                system_variables=system_variables,
+                user_variables=user_variables,
+                include_history=include_history,
+                history_variable=history_variable,
+            )
+            | self.chat_model
         )
-        return chat_prompt | self.chat_model
 
     # ------------------------------------------------------------------
     # Structured Output via LangChain (`with_structured_output`)
@@ -643,6 +490,35 @@ class LiteLLMGateway:
             strict=strict,
         )
 
+    def _prepare_structured_templates(
+        self,
+        output_schema: Union[Type[TModel], type, Dict[str, Any]],
+        *,
+        system_prompt: Optional[PromptSpec],
+        user_prompt: Optional[PromptSpec],
+        system_prompt_name: str,
+        user_prompt_name: str,
+        system_variables: Optional[Mapping[str, Any]],
+        user_variables: Optional[Mapping[str, Any]],
+        query_params: Optional[Mapping[str, Any]] = None,
+        shared_keys: Sequence[str] = (),
+    ) -> Tuple[PromptTemplate, PromptTemplate, Dict[str, Any], Dict[str, Any]]:
+        """Resolve structured templates and auto-inject serialized `output_schema` / `query_params`."""
+        sys_tpl = self.resolve_system_template(system_prompt, system_prompt_name=system_prompt_name)
+        usr_tpl = self.resolve_user_template(user_prompt, user_prompt_name=user_prompt_name)
+        schema_description = describe_output_schema(output_schema)
+        shared_set = set(shared_keys)
+
+        sys_vars = dict(system_variables or {})
+        usr_vars = dict(user_variables or {})
+        if "output_schema" in sys_tpl.variables and "output_schema" not in sys_vars and "output_schema" not in shared_set:
+            sys_vars["output_schema"] = schema_description
+        if "output_schema" in usr_tpl.variables and "output_schema" not in usr_vars and "output_schema" not in shared_set:
+            usr_vars["output_schema"] = schema_description
+        if query_params is not None and "query_params" not in usr_vars:
+            usr_vars["query_params"] = query_params
+        return sys_tpl, usr_tpl, sys_vars, usr_vars
+
     def as_structured_chain(
         self,
         output_schema: Union[Type[TModel], type, Dict[str, Any]],
@@ -659,22 +535,16 @@ class LiteLLMGateway:
         include_raw: bool = False,
         strict: Optional[bool] = None,
     ) -> Runnable:
-        """Build a LangChain LCEL chain (`ChatPromptTemplate | ChatLiteLLMRouter.with_structured_output`) via `PromptTemplate.to_langchain()`."""
-        sys_tpl = self.resolve_system_template(
-            system_prompt, system_prompt_name=system_prompt_name
+        """Build a LangChain LCEL chain (`ChatPromptTemplate | ChatLiteLLMRouter.with_structured_output`)."""
+        sys_tpl, usr_tpl, sys_vars, usr_vars = self._prepare_structured_templates(
+            output_schema,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            system_prompt_name=system_prompt_name,
+            user_prompt_name=user_prompt_name,
+            system_variables=system_variables,
+            user_variables=user_variables,
         )
-        usr_tpl = self.resolve_user_template(
-            user_prompt, user_prompt_name=user_prompt_name
-        )
-
-        schema_description = describe_output_schema(output_schema)
-        sys_vars: Dict[str, Any] = dict(system_variables or {})
-        usr_vars: Dict[str, Any] = dict(user_variables or {})
-        if "output_schema" in sys_tpl.variables and "output_schema" not in sys_vars:
-            sys_vars["output_schema"] = schema_description
-        if "output_schema" in usr_tpl.variables and "output_schema" not in usr_vars:
-            usr_vars["output_schema"] = schema_description
-
         chat_prompt = self.build_chat_prompt_template(
             system_prompt=sys_tpl,
             user_prompt=usr_tpl,
@@ -683,13 +553,9 @@ class LiteLLMGateway:
             include_history=include_history,
             history_variable=history_variable,
         )
-        structured_llm = self.with_structured_output(
-            output_schema,
-            method=method,
-            include_raw=include_raw,
-            strict=strict,
+        return chat_prompt | self.with_structured_output(
+            output_schema, method=method, include_raw=include_raw, strict=strict
         )
-        return chat_prompt | structured_llm
 
     def _build_structured_messages(
         self,
@@ -707,32 +573,22 @@ class LiteLLMGateway:
         strict: bool = False,
         **shared_variables: Any,
     ) -> List[BaseMessage]:
-        """Render system & user `PromptTemplate` instances with serialized `output_schema` and build LangChain messages."""
         if rendered_prompts is not None:
             return self.build_messages(
                 rendered_prompts=rendered_prompts,
                 conversation_history=conversation_history,
             )
-
-        schema_description = describe_output_schema(output_schema)
-        sys_vars: Dict[str, Any] = dict(system_variables or {})
-        usr_vars: Dict[str, Any] = dict(user_variables or {})
-        merged_shared: Dict[str, Any] = dict(shared_variables)
-
-        # Populate `output_schema` automatically if the selected templates expect it.
-        sys_tpl = self.resolve_system_template(
-            system_prompt, system_prompt_name=system_prompt_name
+        sys_tpl, usr_tpl, sys_vars, usr_vars = self._prepare_structured_templates(
+            output_schema,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            system_prompt_name=system_prompt_name,
+            user_prompt_name=user_prompt_name,
+            system_variables=system_variables,
+            user_variables=user_variables,
+            query_params=query_params,
+            shared_keys=tuple(shared_variables.keys()),
         )
-        usr_tpl = self.resolve_user_template(
-            user_prompt, user_prompt_name=user_prompt_name
-        )
-        if "output_schema" in sys_tpl.variables and "output_schema" not in sys_vars and "output_schema" not in merged_shared:
-            sys_vars["output_schema"] = schema_description
-        if "output_schema" in usr_tpl.variables and "output_schema" not in usr_vars and "output_schema" not in merged_shared:
-            usr_vars["output_schema"] = schema_description
-        if query_params is not None and "query_params" not in usr_vars:
-            usr_vars["query_params"] = query_params
-
         return self.build_messages(
             system_prompt=sys_tpl,
             user_prompt=usr_tpl,
@@ -740,15 +596,10 @@ class LiteLLMGateway:
             user_variables=usr_vars,
             conversation_history=conversation_history,
             strict=strict,
-            **merged_shared,
+            **shared_variables,
         )
 
-    def _finalize_structured_result(
-        self,
-        raw_envelope: Mapping[str, Any],
-        *,
-        include_raw: bool,
-    ) -> Any:
+    def _finalize_structured_result(self, raw_envelope: Mapping[str, Any], *, include_raw: bool) -> Any:
         """Validate `include_raw=True` structured output envelope and attach normalized metadata."""
         parsing_error = raw_envelope.get("parsing_error")
         parsed = raw_envelope.get("parsed")
@@ -760,20 +611,15 @@ class LiteLLMGateway:
             raise ValueError(f"Structured output parsing failed: {parsing_error}")
         if parsed is None:
             raise ValueError("Structured output invocation returned no parsed object.")
+        if not include_raw:
+            return parsed
 
-        if include_raw:
-            metadata = (
-                self.extract_response_metadata(raw_message)
-                if raw_message is not None
-                else {}
-            )
-            return {
-                "parsed": parsed,
-                "raw": raw_message,
-                "parsing_error": None,
-                "metadata": metadata,
-            }
-        return parsed
+        return {
+            "parsed": parsed,
+            "raw": raw_message,
+            "parsing_error": None,
+            "metadata": self.extract_response_metadata(raw_message) if raw_message is not None else {},
+        }
 
     @staticmethod
     def serialize_structured_output(structured_obj: Any) -> Dict[str, Any]:
@@ -784,68 +630,17 @@ class LiteLLMGateway:
             return dict(structured_obj)
         return {"value": structured_obj}
 
-    @staticmethod
-    def format_structured_text(structured_obj: Any) -> str:
+    @classmethod
+    def format_structured_text(cls, structured_obj: Any) -> str:
         """Extract a human-readable summary string from a structured response object."""
-        if isinstance(structured_obj, BaseModel):
+        if isinstance(structured_obj, (BaseModel, Mapping)):
+            data = cls.serialize_structured_output(structured_obj)
             for field_name in ("answer", "response", "summary", "content"):
-                val = getattr(structured_obj, field_name, None)
+                val = data.get(field_name)
                 if isinstance(val, str) and val.strip():
                     return val.strip()
-            return structured_obj.model_dump_json(indent=2)
-        if isinstance(structured_obj, Mapping):
-            for field_name in ("answer", "response", "summary", "content"):
-                val = structured_obj.get(field_name)
-                if isinstance(val, str) and val.strip():
-                    return val.strip()
-            return json.dumps(dict(structured_obj), indent=2, ensure_ascii=False, default=str)
+            return json.dumps(data, indent=2, ensure_ascii=False, default=str)
         return str(structured_obj)
-
-    @overload
-    def invoke_structured(
-        self,
-        output_schema: Type[TModel],
-        *,
-        system_prompt: Optional[PromptSpec] = ...,
-        user_prompt: Optional[PromptSpec] = ...,
-        system_prompt_name: str = ...,
-        user_prompt_name: str = ...,
-        system_variables: Optional[Mapping[str, Any]] = ...,
-        user_variables: Optional[Mapping[str, Any]] = ...,
-        query_params: Optional[Mapping[str, Any]] = ...,
-        rendered_prompts: Optional[RenderedPromptPair] = ...,
-        conversation_history: Optional[Sequence[Union[str, BaseMessage]]] = ...,
-        method: StructuredOutputMethod = ...,
-        include_raw: Literal[False] = ...,
-        strict_schema: Optional[bool] = ...,
-        strict_prompts: bool = ...,
-        config: Optional[RunnableConfig] = ...,
-        invoke_kwargs: Optional[Mapping[str, Any]] = ...,
-        **shared_variables: Any,
-    ) -> TModel: ...
-
-    @overload
-    def invoke_structured(
-        self,
-        output_schema: Union[Type[TModel], type, Dict[str, Any]],
-        *,
-        system_prompt: Optional[PromptSpec] = ...,
-        user_prompt: Optional[PromptSpec] = ...,
-        system_prompt_name: str = ...,
-        user_prompt_name: str = ...,
-        system_variables: Optional[Mapping[str, Any]] = ...,
-        user_variables: Optional[Mapping[str, Any]] = ...,
-        query_params: Optional[Mapping[str, Any]] = ...,
-        rendered_prompts: Optional[RenderedPromptPair] = ...,
-        conversation_history: Optional[Sequence[Union[str, BaseMessage]]] = ...,
-        method: StructuredOutputMethod = ...,
-        include_raw: Literal[True],
-        strict_schema: Optional[bool] = ...,
-        strict_prompts: bool = ...,
-        config: Optional[RunnableConfig] = ...,
-        invoke_kwargs: Optional[Mapping[str, Any]] = ...,
-        **shared_variables: Any,
-    ) -> Dict[str, Any]: ...
 
     def invoke_structured(
         self,
@@ -883,7 +678,6 @@ class LiteLLMGateway:
             strict=strict_prompts,
             **shared_variables,
         )
-        call_kwargs = dict(invoke_kwargs or {})
         schema_label = getattr(output_schema, "__name__", type(output_schema).__name__)
         with _logfire_span(
             "litellm_gateway.invoke_structured",
@@ -896,60 +690,11 @@ class LiteLLMGateway:
                 f"LiteLLMGateway structured invoke '{schema_label}' via '{self.primary_group}' "
                 f"({self.primary_model}) with method='{method}'"
             )
-            structured_runnable = self.with_structured_output(
-                output_schema,
-                method=method,
-                include_raw=True,
-                strict=strict_schema,
+            runnable = self.with_structured_output(
+                output_schema, method=method, include_raw=True, strict=strict_schema
             )
-            envelope = structured_runnable.invoke(messages, config=config, **call_kwargs)
+            envelope = runnable.invoke(messages, config=config, **dict(invoke_kwargs or {}))
             return self._finalize_structured_result(envelope, include_raw=include_raw)
-
-    @overload
-    async def ainvoke_structured(
-        self,
-        output_schema: Type[TModel],
-        *,
-        system_prompt: Optional[PromptSpec] = ...,
-        user_prompt: Optional[PromptSpec] = ...,
-        system_prompt_name: str = ...,
-        user_prompt_name: str = ...,
-        system_variables: Optional[Mapping[str, Any]] = ...,
-        user_variables: Optional[Mapping[str, Any]] = ...,
-        query_params: Optional[Mapping[str, Any]] = ...,
-        rendered_prompts: Optional[RenderedPromptPair] = ...,
-        conversation_history: Optional[Sequence[Union[str, BaseMessage]]] = ...,
-        method: StructuredOutputMethod = ...,
-        include_raw: Literal[False] = ...,
-        strict_schema: Optional[bool] = ...,
-        strict_prompts: bool = ...,
-        config: Optional[RunnableConfig] = ...,
-        invoke_kwargs: Optional[Mapping[str, Any]] = ...,
-        **shared_variables: Any,
-    ) -> TModel: ...
-
-    @overload
-    async def ainvoke_structured(
-        self,
-        output_schema: Union[Type[TModel], type, Dict[str, Any]],
-        *,
-        system_prompt: Optional[PromptSpec] = ...,
-        user_prompt: Optional[PromptSpec] = ...,
-        system_prompt_name: str = ...,
-        user_prompt_name: str = ...,
-        system_variables: Optional[Mapping[str, Any]] = ...,
-        user_variables: Optional[Mapping[str, Any]] = ...,
-        query_params: Optional[Mapping[str, Any]] = ...,
-        rendered_prompts: Optional[RenderedPromptPair] = ...,
-        conversation_history: Optional[Sequence[Union[str, BaseMessage]]] = ...,
-        method: StructuredOutputMethod = ...,
-        include_raw: Literal[True],
-        strict_schema: Optional[bool] = ...,
-        strict_prompts: bool = ...,
-        config: Optional[RunnableConfig] = ...,
-        invoke_kwargs: Optional[Mapping[str, Any]] = ...,
-        **shared_variables: Any,
-    ) -> Dict[str, Any]: ...
 
     async def ainvoke_structured(
         self,
@@ -987,7 +732,6 @@ class LiteLLMGateway:
             strict=strict_prompts,
             **shared_variables,
         )
-        call_kwargs = dict(invoke_kwargs or {})
         schema_label = getattr(output_schema, "__name__", type(output_schema).__name__)
         with _logfire_span(
             "litellm_gateway.ainvoke_structured",
@@ -1000,13 +744,10 @@ class LiteLLMGateway:
                 f"LiteLLMGateway async structured invoke '{schema_label}' via '{self.primary_group}' "
                 f"({self.primary_model}) with method='{method}'"
             )
-            structured_runnable = self.with_structured_output(
-                output_schema,
-                method=method,
-                include_raw=True,
-                strict=strict_schema,
+            runnable = self.with_structured_output(
+                output_schema, method=method, include_raw=True, strict=strict_schema
             )
-            envelope = await structured_runnable.ainvoke(messages, config=config, **call_kwargs)
+            envelope = await runnable.ainvoke(messages, config=config, **dict(invoke_kwargs or {}))
             return self._finalize_structured_result(envelope, include_raw=include_raw)
 
     # ------------------------------------------------------------------
@@ -1018,12 +759,10 @@ class LiteLLMGateway:
         raw_meta = dict(getattr(message, "response_metadata", None) or {})
         model_id = raw_meta.get("model_id")
         model_name = raw_meta.get("model_name") or self.primary_model
-
-        used_fallback = False
-        if isinstance(model_id, str) and model_id.startswith("fallback-"):
-            used_fallback = True
-        elif isinstance(model_name, str) and model_name in self.fallback_models:
-            used_fallback = True
+        used_fallback = (
+            (isinstance(model_id, str) and model_id.startswith("fallback-"))
+            or (isinstance(model_name, str) and model_name in self.fallback_models)
+        )
 
         usage = getattr(message, "usage_metadata", None)
         if usage is None and raw_meta.get("token_usage") is not None:
@@ -1051,8 +790,19 @@ class LiteLLMGateway:
 
     @staticmethod
     def extract_text(message: Any) -> str:
-        """Extract plain text content from an LLM response message."""
-        return _coerce_message_text(message)
+        """Extract plain text content from a LangChain message or content block list."""
+        content = getattr(message, "content", message)
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            parts = [
+                block if isinstance(block, str) else str(block.get("text") or block.get("content") or "")
+                if isinstance(block, (str, Mapping))
+                else str(block)
+                for block in content
+            ]
+            return "\n".join(p for p in parts if p).strip()
+        return str(content or "")
 
     def invoke(
         self,
@@ -1083,17 +833,8 @@ class LiteLLMGateway:
             strict=strict,
             **shared_variables,
         )
-        call_kwargs = dict(invoke_kwargs or {})
-        sys_label = (
-            system_prompt.name
-            if isinstance(system_prompt, PromptTemplate)
-            else str(system_prompt or system_prompt_name or self.system_prompt_name)
-        )
-        usr_label = (
-            user_prompt.name
-            if isinstance(user_prompt, PromptTemplate)
-            else str(user_prompt or user_prompt_name or self.user_prompt_name)
-        )
+        sys_label = self._prompt_label(system_prompt or system_prompt_name or self.system_prompt)
+        usr_label = self._prompt_label(user_prompt or user_prompt_name or self.user_prompt)
         with _logfire_span(
             "litellm_gateway.invoke",
             primary_model=self.primary_model,
@@ -1105,8 +846,7 @@ class LiteLLMGateway:
                 f"LiteLLMGateway invoking '{self.primary_group}' ({self.primary_model}) "
                 f"with least-busy fallbacks {list(self.fallback_models)}"
             )
-            response = self.chat_model.invoke(messages, config=config, **call_kwargs)
-            return response
+            return self.chat_model.invoke(messages, config=config, **dict(invoke_kwargs or {}))
 
     async def ainvoke(
         self,
@@ -1137,17 +877,8 @@ class LiteLLMGateway:
             strict=strict,
             **shared_variables,
         )
-        call_kwargs = dict(invoke_kwargs or {})
-        sys_label = (
-            system_prompt.name
-            if isinstance(system_prompt, PromptTemplate)
-            else str(system_prompt or system_prompt_name or self.system_prompt_name)
-        )
-        usr_label = (
-            user_prompt.name
-            if isinstance(user_prompt, PromptTemplate)
-            else str(user_prompt or user_prompt_name or self.user_prompt_name)
-        )
+        sys_label = self._prompt_label(system_prompt or system_prompt_name or self.system_prompt)
+        usr_label = self._prompt_label(user_prompt or user_prompt_name or self.user_prompt)
         with _logfire_span(
             "litellm_gateway.ainvoke",
             primary_model=self.primary_model,
@@ -1159,8 +890,7 @@ class LiteLLMGateway:
                 f"LiteLLMGateway async invoking '{self.primary_group}' ({self.primary_model}) "
                 f"with least-busy fallbacks {list(self.fallback_models)}"
             )
-            response = await self.chat_model.ainvoke(messages, config=config, **call_kwargs)
-            return response
+            return await self.chat_model.ainvoke(messages, config=config, **dict(invoke_kwargs or {}))
 
 
 def get_litellm_gateway(**kwargs: Any) -> LiteLLMGateway:
@@ -1174,12 +904,6 @@ __all__ = [
     "DEFAULT_PRIMARY_MODEL",
     "DEFAULT_FALLBACK_MODELS",
     "DEFAULT_ROUTING_STRATEGY",
-    "DEFAULT_TIMEOUT_SECONDS",
-    "DEFAULT_NUM_RETRIES",
-    "DEFAULT_ALLOWED_FAILS",
-    "DEFAULT_COOLDOWN_TIME",
-    "DEFAULT_TEMPERATURE",
-    "DEFAULT_MAX_TOKENS",
     "PromptSpec",
     "StructuredOutputMethod",
     "RAGStructuredResponse",
